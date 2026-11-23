@@ -1,0 +1,64 @@
+/* Pure OLED Monochrome + High-Contrast Ink (OKLCH) */
+:root {
+  --bg-canvas: oklch(9% 0 0);
+  --bg-rail: oklch(12% 0 0);
+  --bg-elevated: oklch(16% 0 0);
+  --bg-hover: oklch(20% 0 0);
+
+  --border-subtle: oklch(100% 0 0 / 0.08);
+  --border-strong: oklch(100% 0 0 / 0.16);
+
+  --ink-primary: oklch(95% 0 0);
+  --ink-secondary: oklch(72% 0 0);
+  --ink-muted: oklch(50% 0 0);
+
+  /* Color earned strictly by diff, agent status, and ports */
+  --status-working: oklch(74% 0.15 152);
+  --status-waiting: oklch(80% 0.15 78);
+  --status-port: oklch(76% 0.12 230);
+
+  --diff-add-bg: oklch(56% 0.14 152 / 0.15);
+  --diff-del-bg: oklch(58% 0.17 22 / 0.15);
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-close: 150ms;
+  --dur-open: 220ms;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "zero" 1, "calt" 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
