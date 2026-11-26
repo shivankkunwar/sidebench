@@ -3,5 +3,9 @@
   "identifier": "default",
   "description": "Default desktop capabilities for Sidebench",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "opener:default"
+  ]
 }

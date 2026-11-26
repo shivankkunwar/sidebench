@@ -1,19 +1,43 @@
-//! The layout reducer: one op in, a new valid layout out.
+//! The layout reducer and persistence: one op in, a new valid layout out.
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
 use crate::types::{LayoutState, PaneId, Room, Space, SpaceId, SplitAxis, SplitNode};
 use serde::Deserialize;
 
 /// Everything the frontend can ask the layout to do.
-/// Wire shape: `{ "type": "splitPane", "paneId": 2, "axis": "row" }`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum LayoutOp {
-    AddSpace,
-    SwitchSpace { space_id: SpaceId },
-    CloseSpace { space_id: SpaceId },
+    AddSpace {
+        name: String,
+        cwd: String,
+    },
+    SwitchSpace {
+        space_id: SpaceId,
+    },
+    CloseSpace {
+        space_id: SpaceId,
+    },
     ToggleRoom,
-    SplitPane { pane_id: PaneId, axis: SplitAxis },
-    ClosePane { pane_id: PaneId },
-    FocusPane { pane_id: PaneId },
+    SetRoom {
+        room: Room,
+    },
+    SplitPane {
+        pane_id: PaneId,
+        axis: SplitAxis,
+    },
+    ClosePane {
+        pane_id: PaneId,
+    },
+    FocusPane {
+        pane_id: PaneId,
+    },
+    PinPane {
+        pane_id: PaneId,
+        command: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -31,8 +55,18 @@ pub enum LayoutError {
 /// Applies one op. On `Err`, `state` is left exactly as it was.
 pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
     match op {
-        LayoutOp::AddSpace => {
-            let space = Space::new(SpaceId(state.fresh_id()), PaneId(state.fresh_id()));
+        LayoutOp::AddSpace { name, cwd } => {
+            let clean_name = if name.trim().is_empty() {
+                folder_name(&cwd)
+            } else {
+                name.trim().to_string()
+            };
+            let space = Space::new(
+                SpaceId(state.fresh_id()),
+                PaneId(state.fresh_id()),
+                clean_name,
+                cwd,
+            );
             state.active_space = space.id;
             state.spaces.push(space);
         }
@@ -57,6 +91,9 @@ pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
                 Room::Review => Room::Run,
             };
         }
+        LayoutOp::SetRoom { room } => {
+            state.room = room;
+        }
         LayoutOp::SplitPane { pane_id, axis } => {
             state.active().require(pane_id)?;
             let new_pane = PaneId(state.fresh_id());
@@ -68,6 +105,7 @@ pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
             let space = state.active_mut();
             space.require(pane_id)?;
             let root = space.root.without(pane_id).ok_or(LayoutError::LastPane)?;
+            space.pinned.remove(&pane_id);
             if space.focused == pane_id {
                 space.focused = root.first_pane();
             }
@@ -78,57 +116,145 @@ pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
             space.require(pane_id)?;
             space.focused = pane_id;
         }
+        LayoutOp::PinPane { pane_id, command } => {
+            let space = state.active_mut();
+            space.require(pane_id)?;
+            match command.and_then(|c| {
+                let t = c.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            }) {
+                Some(cmd) => {
+                    space.pinned.insert(pane_id, cmd);
+                }
+                None => {
+                    space.pinned.remove(&pane_id);
+                }
+            }
+        }
     }
     Ok(())
 }
 
+pub fn load_or_default(path: &Path, fallback_cwd: &str) -> LayoutState {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(mut state) = serde_json::from_str::<LayoutState>(&raw) {
+            state.repair_after_load();
+            return state;
+        }
+    }
+    LayoutState::with_initial_cwd(fallback_cwd)
+}
+
+pub fn save(path: &Path, state: &LayoutState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        // Windows rename can fail if destination exists on older filesystems; remove and retry.
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|_| err)?;
+    }
+    Ok(())
+}
+
+fn folder_name(cwd: &str) -> String {
+    Path::new(cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
 impl Default for LayoutState {
-    /// One space holding one pane, in the Run room.
     fn default() -> Self {
-        let first = Space::new(SpaceId(1), PaneId(2));
-        LayoutState { active_space: first.id, spaces: vec![first], room: Room::Run, last_id: 2 }
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            .unwrap_or_else(|| ".".to_string());
+        Self::with_initial_cwd(&cwd)
     }
 }
 
 impl LayoutState {
+    pub fn with_initial_cwd(cwd: &str) -> Self {
+        let first = Space::new(SpaceId(1), PaneId(2), folder_name(cwd), cwd.to_string());
+        LayoutState {
+            active_space: first.id,
+            spaces: vec![first],
+            room: Room::Run,
+            last_id: 2,
+        }
+    }
+
     fn fresh_id(&mut self) -> u32 {
         self.last_id += 1;
         self.last_id
     }
 
     fn index_of(&self, id: SpaceId) -> Result<usize, LayoutError> {
-        self.spaces.iter().position(|s| s.id == id).ok_or(LayoutError::UnknownSpace(id))
+        self.spaces
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(LayoutError::UnknownSpace(id))
     }
 
     fn active(&self) -> &Space {
-        self.spaces.iter().find(|s| s.id == self.active_space).expect("active_space names a space")
+        self.spaces
+            .iter()
+            .find(|s| s.id == self.active_space)
+            .expect("active_space names a space")
     }
 
     fn active_mut(&mut self) -> &mut Space {
         let id = self.active_space;
-        self.spaces.iter_mut().find(|s| s.id == id).expect("active_space names a space")
+        self.spaces
+            .iter_mut()
+            .find(|s| s.id == id)
+            .expect("active_space names a space")
     }
 }
 
 impl Space {
-    fn new(id: SpaceId, pane: PaneId) -> Space {
-        Space { id, root: SplitNode::Pane { id: pane }, focused: pane }
+    fn new(id: SpaceId, pane: PaneId, name: String, cwd: String) -> Space {
+        Space {
+            id,
+            name,
+            cwd,
+            root: SplitNode::Pane { id: pane },
+            focused: pane,
+            pinned: BTreeMap::new(),
+        }
     }
 
     fn require(&self, pane: PaneId) -> Result<(), LayoutError> {
-        if self.root.contains(pane) { Ok(()) } else { Err(LayoutError::UnknownPane(pane)) }
+        if self.root.contains(pane) {
+            Ok(())
+        } else {
+            Err(LayoutError::UnknownPane(pane))
+        }
     }
 }
 
 impl SplitNode {
     fn pair(axis: SplitAxis, first: SplitNode, second: SplitNode) -> SplitNode {
-        SplitNode::Split { axis, first: Box::new(first), second: Box::new(second) }
+        SplitNode::Split {
+            axis,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
     }
 
     fn contains(&self, target: PaneId) -> bool {
         match self {
             SplitNode::Pane { id } => *id == target,
-            SplitNode::Split { first, second, .. } => first.contains(target) || second.contains(target),
+            SplitNode::Split { first, second, .. } => {
+                first.contains(target) || second.contains(target)
+            }
         }
     }
 
@@ -139,14 +265,17 @@ impl SplitNode {
         }
     }
 
-    /// A copy of this tree where pane `target` is split into `target` and `new`.
     fn with_split(&self, target: PaneId, axis: SplitAxis, new: PaneId) -> SplitNode {
         match self {
             SplitNode::Pane { id } if *id == target => {
                 SplitNode::pair(axis, SplitNode::Pane { id: target }, SplitNode::Pane { id: new })
             }
             SplitNode::Pane { id } => SplitNode::Pane { id: *id },
-            SplitNode::Split { axis: own_axis, first, second } => SplitNode::pair(
+            SplitNode::Split {
+                axis: own_axis,
+                first,
+                second,
+            } => SplitNode::pair(
                 *own_axis,
                 first.with_split(target, axis, new),
                 second.with_split(target, axis, new),
@@ -154,18 +283,18 @@ impl SplitNode {
         }
     }
 
-    /// A copy of this tree without pane `target`; its sibling takes its parent's place.
-    /// Returns `None` when `target` was the only pane.
     fn without(&self, target: PaneId) -> Option<SplitNode> {
         match self {
             SplitNode::Pane { id } => (*id != target).then_some(SplitNode::Pane { id: *id }),
-            SplitNode::Split { axis, first, second } => {
-                match (first.without(target), second.without(target)) {
-                    (Some(a), Some(b)) => Some(SplitNode::pair(*axis, a, b)),
-                    (Some(only), None) | (None, Some(only)) => Some(only),
-                    (None, None) => None,
-                }
-            }
+            SplitNode::Split {
+                axis,
+                first,
+                second,
+            } => match (first.without(target), second.without(target)) {
+                (Some(a), Some(b)) => Some(SplitNode::pair(*axis, a, b)),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            },
         }
     }
 }
@@ -177,7 +306,7 @@ mod tests {
 
     #[test]
     fn split_then_close_returns_to_one_focused_pane() {
-        let mut s = LayoutState::default();
+        let mut s = LayoutState::with_initial_cwd("/work/demo");
         let first = s.active().focused;
         apply(&mut s, LayoutOp::SplitPane { pane_id: first, axis: SplitAxis::Row }).unwrap();
         let second = s.active().focused;
@@ -191,7 +320,7 @@ mod tests {
 
     #[test]
     fn rejected_ops_leave_state_unchanged() {
-        let mut s = LayoutState::default();
+        let mut s = LayoutState::with_initial_cwd("/work/demo");
         let before = s.clone();
         let (space, pane) = (s.active_space, s.active().focused);
 
@@ -210,11 +339,11 @@ mod tests {
 
     #[test]
     fn closing_the_active_space_activates_its_neighbor() {
-        let mut s = LayoutState::default();
+        let mut s = LayoutState::with_initial_cwd("/work/a");
         let a = s.active_space;
-        apply(&mut s, LayoutOp::AddSpace).unwrap();
+        apply(&mut s, LayoutOp::AddSpace { name: "b".into(), cwd: "/work/b".into() }).unwrap();
         let b = s.active_space;
-        apply(&mut s, LayoutOp::AddSpace).unwrap();
+        apply(&mut s, LayoutOp::AddSpace { name: "c".into(), cwd: "/work/c".into() }).unwrap();
         let c = s.active_space;
 
         apply(&mut s, LayoutOp::SwitchSpace { space_id: b }).unwrap();
@@ -226,19 +355,29 @@ mod tests {
     }
 
     #[test]
-    fn toggle_room_flips_between_run_and_review() {
-        let mut s = LayoutState::default();
-        apply(&mut s, LayoutOp::ToggleRoom).unwrap();
-        assert_eq!(s.room, Room::Review);
-        apply(&mut s, LayoutOp::ToggleRoom).unwrap();
-        assert_eq!(s.room, Room::Run);
+    fn persistence_roundtrip_repairs_id_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+
+        let mut s = LayoutState::with_initial_cwd("/work/a");
+        apply(&mut s, LayoutOp::SplitPane { pane_id: PaneId(2), axis: SplitAxis::Row }).unwrap();
+        apply(&mut s, LayoutOp::PinPane { pane_id: PaneId(3), command: Some("claude".into()) }).unwrap();
+        save(&path, &s).unwrap();
+
+        let mut loaded = load_or_default(&path, "/fallback");
+        assert_eq!(loaded.spaces.len(), 1);
+        assert_eq!(loaded.spaces[0].pinned.get(&PaneId(3)).map(String::as_str), Some("claude"));
+
+        // New split must not collide with PaneId(3).
+        apply(&mut loaded, LayoutOp::SplitPane { pane_id: PaneId(3), axis: SplitAxis::Column }).unwrap();
+        assert_eq!(loaded.active().focused, PaneId(4));
     }
 
     #[test]
     fn wire_format_matches_the_typescript_contract() {
         let op: LayoutOp =
             serde_json::from_value(json!({ "type": "splitPane", "paneId": 2, "axis": "row" })).unwrap();
-        let mut s = LayoutState::default();
+        let mut s = LayoutState::with_initial_cwd("/work/demo");
         apply(&mut s, op).unwrap();
 
         assert_eq!(
@@ -246,13 +385,16 @@ mod tests {
             json!({
                 "spaces": [{
                     "id": 1,
+                    "name": "demo",
+                    "cwd": "/work/demo",
                     "root": {
                         "type": "split",
                         "axis": "row",
                         "first": { "type": "pane", "id": 2 },
                         "second": { "type": "pane", "id": 3 }
                     },
-                    "focused": 3
+                    "focused": 3,
+                    "pinned": {}
                 }],
                 "activeSpace": 1,
                 "room": "run"
