@@ -2,8 +2,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use sidebench_core::document::{self, DocumentSnapshot, Eol, SaveOutcome};
 use sidebench_core::layout::{self, LayoutOp};
+use sidebench_core::repo::{self, BranchInfo, CommitRow, RepoStatus, SyncOp};
 use sidebench_core::session::{self, SessionManager};
+use sidebench_core::tree::{self, SearchHit};
 use sidebench_core::types::LayoutState;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, State, WindowEvent};
@@ -95,6 +98,142 @@ async fn port_open(port: u16) -> bool {
         .unwrap_or(false)
 }
 
+// --- Git commands (off the main thread via spawn_blocking) ---
+
+#[tauri::command]
+async fn git_status(cwd: String) -> Result<RepoStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || repo::status(&cwd))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_blob(cwd: String, rev_spec: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || repo::read_blob(&cwd, &rev_spec))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_set_index(cwd: String, rel_path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || repo::set_index(&cwd, &rel_path, &content))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_stage(cwd: String, rel_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || repo::stage_file(&cwd, &rel_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_unstage(cwd: String, rel_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || repo::unstage_file(&cwd, &rel_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_discard(cwd: String, rel_path: String, untracked: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || repo::discard_file(&cwd, &rel_path, untracked))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_commit(cwd: String, message: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || repo::commit(&cwd, &message, true))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_log(cwd: String, limit: Option<usize>) -> Result<Vec<CommitRow>, String> {
+    let lim = limit.unwrap_or(120);
+    tauri::async_runtime::spawn_blocking(move || repo::log_graph(&cwd, lim))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_branches(cwd: String) -> Result<Vec<BranchInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || repo::branches(&cwd))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_switch_branch(cwd: String, name: String, create: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || repo::switch_branch(&cwd, &name, create))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_sync(cwd: String, op: SyncOp) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || repo::sync(&cwd, op))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// --- Document & Tree commands ---
+
+#[tauri::command]
+async fn doc_open(cwd: String, rel_path: String) -> Result<DocumentSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || document::open(&cwd, &rel_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn doc_save(
+    cwd: String,
+    rel_path: String,
+    text: String,
+    expected_hash: Option<String>,
+    eol: Eol,
+    has_bom: bool,
+    format: bool,
+) -> Result<SaveOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        document::save(
+            &cwd,
+            &rel_path,
+            &text,
+            expected_hash.as_deref(),
+            eol,
+            has_bom,
+            format,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn doc_create(cwd: String, rel_path: String, is_dir: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || document::create_entry(&cwd, &rel_path, is_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn tree_files(cwd: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || tree::list_files(&cwd))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn tree_search(cwd: String, query: String, limit: Option<usize>) -> Result<Vec<SearchHit>, String> {
+    let lim = limit.unwrap_or(150);
+    tauri::async_runtime::spawn_blocking(move || tree::search(&cwd, &query, lim))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg(target_os = "macos")]
 fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
@@ -109,7 +248,6 @@ fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<t
             &PredefinedMenuItem::quit(app, None)?,
         ],
     )?;
-    // Keep Edit menu so Cmd+C/V/X/A work in WKWebView, omit CloseWindow so Cmd+W stays in-app.
     let edit_menu = Submenu::with_items(
         app,
         "Edit",
@@ -178,6 +316,22 @@ pub fn run() {
             pty_write,
             pty_resize,
             port_open,
+            git_status,
+            git_blob,
+            git_set_index,
+            git_stage,
+            git_unstage,
+            git_discard,
+            git_commit,
+            git_log,
+            git_branches,
+            git_switch_branch,
+            git_sync,
+            doc_open,
+            doc_save,
+            doc_create,
+            tree_files,
+            tree_search,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sidebench");
