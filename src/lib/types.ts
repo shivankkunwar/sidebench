@@ -4,6 +4,8 @@ export type PaneId = number & { readonly __brand: "PaneId" };
 export type Room = "run" | "review";
 export type SplitAxis = "row" | "column";
 export type AgentState = "idle" | "working" | "waiting";
+export type Eol = "lf" | "crlf";
+export type SyncOp = "fetch" | "pull" | "push";
 
 export type SplitNode =
   | { type: "pane"; id: PaneId }
@@ -42,9 +44,63 @@ export interface BootInfo {
   pid: number;
 }
 
-export interface FileLinkTarget {
-  spaceId: SpaceId;
+export interface ChangedFile {
+  path: string;
+  staged: string | null;
+  unstaged: string | null;
+  untracked: boolean;
+}
+
+export interface RepoStatus {
+  isRepo: boolean;
+  branch: string;
+  ahead: number;
+  behind: number;
+  files: ChangedFile[];
+}
+
+export interface CommitRow {
+  hash: string;
+  shortHash: string;
+  parents: string[];
+  author: string;
+  relativeTime: string;
+  refs: string[];
+  subject: string;
+  lane: number;
+  parentLanes: number[];
+}
+
+export interface BranchInfo {
+  name: string;
+  current: boolean;
+}
+
+export interface DocumentSnapshot {
+  path: string;
+  text: string;
+  hash: string;
+  eol: Eol;
+  hasBom: boolean;
+  readonly: boolean;
+}
+
+export type SaveOutcome =
+  | { status: "saved"; text: string; hash: string; formatted: boolean }
+  | { status: "conflict"; diskText: string; diskHash: string };
+
+export interface SearchHit {
   path: string;
   line: number;
-  col?: number;
+  col: number;
+  preview: string;
+}
+
+export interface OpenTab {
+  key: string;
+  path: string;
+  mode: "file" | "diff" | "staged";
+  preview: boolean;
+  dirty: boolean;
+  line?: number;
 }

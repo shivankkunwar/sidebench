@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import SpacesRail from "./components/SpacesRail.vue";
 import SplitTree from "./components/SplitTree.vue";
+import ReviewRoom from "./components/ReviewRoom.vue";
 import { matchAppAction, modLabel } from "./lib/keymap";
 import { configureTerminals, disposeRemovedTerminals } from "./lib/terminals";
 import type {
   AgentState,
   BootInfo,
+  BranchInfo,
+  CommitRow,
   LayoutOp,
   LayoutState,
   PaneId,
+  RepoStatus,
   Room,
   Space,
   SpaceId,
@@ -22,13 +26,20 @@ import type {
 const layout = ref<LayoutState | null>(null);
 const bootInfo = ref<BootInfo | null>(null);
 const drawerOpen = ref(false);
+const toastText = ref<string | null>(null);
 const firstPaintMs = ref<number | null>(null);
 const lastToggleMs = ref<number | null>(null);
 
-const branches = ref<Record<number, string>>({});
-const dirtyCounts = ref<Record<number, number>>({});
+const reviewRef = ref<InstanceType<typeof ReviewRoom> | null>(null);
+
+// Keep large repo lists in shallowRef so Vue never wraps thousands of rows in deep Proxies.
+const spaceStatuses = shallowRef<Record<number, RepoStatus>>({});
+const spaceCommits = shallowRef<Record<number, CommitRow[]>>({});
+const spaceBranches = shallowRef<Record<number, BranchInfo[]>>({});
+const spaceFiles = shallowRef<Record<number, string[]>>({});
+
 const paneStates = ref<Record<number, AgentState>>({});
-const detectedPorts = ref<Record<number, Set<number>>>({});
+const detectedPorts = new Map<number, Set<number>>();
 const livePorts = ref<Record<number, number[]>>({});
 
 const isMac = computed(() => bootInfo.value?.os === "macos");
@@ -42,6 +53,22 @@ const activeSpace = computed<Space | null>(() => {
     layout.value.spaces[0] ??
     null
   );
+});
+
+const branchesMap = computed<Record<number, string>>(() => {
+  const out: Record<number, string> = {};
+  for (const [id, st] of Object.entries(spaceStatuses.value)) {
+    out[Number(id)] = st.branch;
+  }
+  return out;
+});
+
+const dirtyCountsMap = computed<Record<number, number>>(() => {
+  const out: Record<number, number> = {};
+  for (const [id, st] of Object.entries(spaceStatuses.value)) {
+    out[Number(id)] = st.files.length;
+  }
+  return out;
 });
 
 function collectPanes(node: SplitNode, out: PaneId[] = []): PaneId[] {
@@ -75,11 +102,52 @@ const spaceAgentStates = computed<Record<number, AgentState>>(() => {
 function spaceIdForPane(paneId: number): SpaceId | null {
   if (!layout.value) return null;
   for (const space of layout.value.spaces) {
-    if (collectPanes(space.root).includes(paneId as PaneId)) {
-      return space.id;
-    }
+    if (paneId === 1_000_000 + space.id) return space.id;
+    if (collectPanes(space.root).includes(paneId as PaneId)) return space.id;
   }
   return null;
+}
+
+let toastTimer: number | null = null;
+function showToast(msg: string) {
+  toastText.value = msg;
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastText.value = null;
+  }, 2200);
+}
+
+async function refreshSpace(space: Space, includeFiles = false) {
+  try {
+    const [status, commits, branches] = await Promise.all([
+      invoke<RepoStatus>("git_status", { cwd: space.cwd }),
+      invoke<CommitRow[]>("git_log", { cwd: space.cwd, limit: 150 }),
+      invoke<BranchInfo[]>("git_branches", { cwd: space.cwd }).catch(() => []),
+    ]);
+    spaceStatuses.value = { ...spaceStatuses.value, [space.id]: status };
+    spaceCommits.value = { ...spaceCommits.value, [space.id]: commits };
+    spaceBranches.value = { ...spaceBranches.value, [space.id]: branches };
+
+    if (includeFiles || !spaceFiles.value[space.id]) {
+      const files = await invoke<string[]>("tree_files", { cwd: space.cwd }).catch(() => []);
+      spaceFiles.value = { ...spaceFiles.value, [space.id]: files };
+    }
+  } catch {
+    // non-git or unreadable folder
+  }
+}
+
+async function refreshAllSpacesStatus() {
+  if (!layout.value) return;
+  for (const s of layout.value.spaces) {
+    const st = await invoke<RepoStatus>("git_status", { cwd: s.cwd }).catch(() => null);
+    if (st) {
+      spaceStatuses.value = { ...spaceStatuses.value, [s.id]: st };
+    }
+  }
+  if (activeSpace.value) {
+    await refreshSpace(activeSpace.value, true);
+  }
 }
 
 async function dispatch(op: LayoutOp) {
@@ -97,6 +165,11 @@ async function dispatch(op: LayoutOp) {
     requestAnimationFrame(() => {
       lastToggleMs.value = Number((performance.now() - t0).toFixed(2));
     });
+    if (activeSpace.value) {
+      void refreshSpace(activeSpace.value, op.type === "switchSpace");
+    }
+  } else if (op.type === "addSpace" && activeSpace.value) {
+    void refreshSpace(activeSpace.value, true);
   }
 }
 
@@ -118,6 +191,15 @@ function setRoom(room: Room) {
   void dispatch({ type: "setRoom", room });
 }
 
+function normalizeLinkPath(rawPath: string, spaceCwd: string): string {
+  const cleanRaw = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const cleanCwd = spaceCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (cleanRaw.toLowerCase().startsWith(cleanCwd.toLowerCase() + "/")) {
+    return cleanRaw.slice(cleanCwd.length + 1);
+  }
+  return cleanRaw;
+}
+
 function onKeydownCapture(e: KeyboardEvent) {
   if (!layout.value || !activeSpace.value) return;
   const action = matchAppAction(e, isMac.value, layout.value.room);
@@ -135,19 +217,23 @@ function onKeydownCapture(e: KeyboardEvent) {
     void dispatch({ type: "splitPane", paneId: focused, axis: "row" });
   } else if (action === "splitBottom" && layout.value.room === "run") {
     void dispatch({ type: "splitPane", paneId: focused, axis: "column" });
-  } else if (action === "closePane" && layout.value.room === "run") {
-    void dispatch({ type: "closePane", paneId: focused });
+  } else if (action === "closePane") {
+    if (layout.value.room === "run") {
+      void dispatch({ type: "closePane", paneId: focused });
+    } else {
+      reviewRef.value?.closeActiveTab();
+    }
   } else if (action === "toggleDrawer" && layout.value.room === "review") {
     drawerOpen.value = !drawerOpen.value;
+  } else if (action === "saveFile" && layout.value.room === "review") {
+    void reviewRef.value?.saveActive();
   }
 }
 
 let portTimer: number | null = null;
 
 async function pollDetectedPorts() {
-  const entries = Object.entries(detectedPorts.value);
-  for (const [sidStr, set] of entries) {
-    const sid = Number(sidStr);
+  for (const [sid, set] of detectedPorts.entries()) {
     const alive: number[] = [];
     for (const port of set) {
       const ok = await invoke<boolean>("port_open", { port });
@@ -155,6 +241,12 @@ async function pollDetectedPorts() {
       else set.delete(port);
     }
     livePorts.value = { ...livePorts.value, [sid]: alive.sort((a, b) => a - b) };
+  }
+}
+
+function onWindowFocus() {
+  if (activeSpace.value) {
+    void refreshSpace(activeSpace.value, false);
   }
 }
 
@@ -178,36 +270,49 @@ onMounted(async () => {
       onPortDetected: (sessionId, port) => {
         const sid = spaceIdForPane(sessionId);
         if (sid === null) return;
-        const set = detectedPorts.value[sid] ?? new Set<number>();
+        const set = detectedPorts.get(sid) ?? new Set<number>();
         set.add(port);
-        detectedPorts.value[sid] = set;
+        detectedPorts.set(sid, set);
         void pollDetectedPorts();
       },
-      onOutputSettled: () => {},
-      onFileLink: () => {
-        if (layout.value?.room !== "review") {
-          void dispatch({ type: "setRoom", room: "review" });
-        }
+      onOutputSettled: (sessionId) => {
+        const sid = spaceIdForPane(sessionId);
+        if (sid === null || !layout.value) return;
+        const space = layout.value.spaces.find((s) => s.id === sid);
+        if (space) void refreshSpace(space, false);
+      },
+      onFileLink: (sessionId, rawPath, line) => {
+        const sid = spaceIdForPane(sessionId);
+        const space = layout.value?.spaces.find((s) => s.id === sid) ?? activeSpace.value;
+        if (!space) return;
+        const rel = normalizeLinkPath(rawPath, space.cwd);
+        void dispatch({ type: "setRoom", room: "review" }).then(() => {
+          void reviewRef.value?.openFileAt(rel, line);
+        });
       },
     },
   });
 
   window.addEventListener("keydown", onKeydownCapture, { capture: true });
+  window.addEventListener("focus", onWindowFocus);
   portTimer = window.setInterval(() => void pollDetectedPorts(), 3000);
+
+  void refreshAllSpacesStatus();
 });
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydownCapture, { capture: true });
+  window.removeEventListener("focus", onWindowFocus);
   if (portTimer !== null) window.clearInterval(portTimer);
 });
 </script>
 
 <template>
-  <div v-if="layout" class="shell">
+  <div v-if="layout && activeSpace" class="shell">
     <header class="topbar">
       <div class="group">
         <span class="wordmark">Sidebench</span>
-        <span v-if="activeSpace" class="muted mono">{{ activeSpace.name }}</span>
+        <span class="muted mono">{{ activeSpace.name }}</span>
       </div>
 
       <div class="group">
@@ -226,10 +331,10 @@ onUnmounted(() => {
           >
             Review
             <span
-              v-if="activeSpace && (dirtyCounts[activeSpace.id] ?? 0) > 0"
+              v-if="(dirtyCountsMap[activeSpace.id] ?? 0) > 0"
               class="dirty-count mono"
             >
-              {{ dirtyCounts[activeSpace.id] }}
+              {{ dirtyCountsMap[activeSpace.id] }}
             </span>
           </button>
         </div>
@@ -245,8 +350,8 @@ onUnmounted(() => {
       <SpacesRail
         :spaces="layout.spaces"
         :active-space="layout.activeSpace"
-        :branches="branches"
-        :dirty-counts="dirtyCounts"
+        :branches="branchesMap"
+        :dirty-counts="dirtyCountsMap"
         :agent-states="spaceAgentStates"
         :ports="livePorts"
         :new-space-hint="newSpaceHint"
@@ -256,7 +361,6 @@ onUnmounted(() => {
       />
 
       <main class="stage">
-        <!-- Every Space stays mounted; visibility switching gives 0 ms toggle without losing PTYs -->
         <section
           v-for="space in layout.spaces"
           :key="space.id"
@@ -284,16 +388,27 @@ onUnmounted(() => {
           :data-visible="layout.room === 'review'"
           aria-label="Review room"
         >
-          <div class="placeholder">
-            <div class="title">Review Room</div>
-            <p class="muted">Changes, Git Graph, Explorer, and editable side-by-side diff arrive in Wave 3.</p>
-          </div>
+          <ReviewRoom
+            ref="reviewRef"
+            :space="activeSpace"
+            :visible="layout.room === 'review'"
+            :drawer-open="drawerOpen"
+            :status="spaceStatuses[activeSpace.id] ?? null"
+            :commits="spaceCommits[activeSpace.id] ?? []"
+            :branches="spaceBranches[activeSpace.id] ?? []"
+            :files="spaceFiles[activeSpace.id] ?? []"
+            @toggle-drawer="drawerOpen = !drawerOpen"
+            @refresh-all="refreshSpace(activeSpace, true)"
+            @toast="showToast"
+          />
         </section>
+
+        <div v-if="toastText" class="toast mono">{{ toastText }}</div>
       </main>
     </div>
 
     <footer class="statusbar mono">
-      <span>{{ activeSpace?.cwd }}</span>
+      <span>{{ activeSpace.cwd }}</span>
       <span>
         first paint {{ firstPaintMs ?? "—" }} ms
         <template v-if="lastToggleMs !== null"> · switch {{ lastToggleMs }} ms</template>
@@ -409,18 +524,18 @@ onUnmounted(() => {
   pointer-events: auto;
 }
 
-.placeholder {
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-}
-
-.title {
-  font-size: 14px;
-  font-weight: 600;
+.toast {
+  position: absolute;
+  bottom: 14px;
+  right: 14px;
+  z-index: 30;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-primary);
+  font-size: 11px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
 }
 
 .statusbar {
