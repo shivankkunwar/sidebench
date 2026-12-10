@@ -73,21 +73,19 @@ pub struct Space {
     pub(crate) cwd: String,
     pub(crate) root: SplitNode,
     pub(crate) focused: PaneId,
-    /// Optional command pinned to a pane for auto-relaunch on app reopen (e.g. `claude` or `npm run dev`).
+    /// Optional command pinned to a pane for auto-relaunch on app reopen.
     #[serde(default)]
     pub(crate) pinned: BTreeMap<PaneId, String>,
 }
 
 /// The whole window layout. Fields are crate-private, so code outside this crate
 /// can only read the state through serde and change it through `layout::apply`.
-/// Rules: `spaces` is never empty, and `active_space` names one of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayoutState {
     pub(crate) spaces: Vec<Space>,
     pub(crate) active_space: SpaceId,
     pub(crate) room: Room,
-    /// The last id handed out. Recomputed on load so persisted JSON stays clean.
     #[serde(skip)]
     pub(crate) last_id: u32,
 }
@@ -99,26 +97,6 @@ impl LayoutState {
             space.root.collect_panes(&mut out);
         }
         out
-    }
-
-    pub fn space_for_pane(&self, pane_id: PaneId) -> Option<(&str, Option<&str>)> {
-        for space in &self.spaces {
-            let mut ids = HashSet::new();
-            space.root.collect_panes(&mut ids);
-            if ids.contains(&pane_id) {
-                let pinned = space.pinned.get(&pane_id).map(|s| s.as_str());
-                return Some((space.cwd.as_str(), pinned));
-            }
-        }
-        None
-    }
-
-    pub fn active_cwd(&self) -> &str {
-        self.spaces
-            .iter()
-            .find(|s| s.id == self.active_space)
-            .map(|s| s.cwd.as_str())
-            .unwrap_or(".")
     }
 
     pub fn repair_after_load(&mut self) {

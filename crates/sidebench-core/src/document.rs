@@ -222,18 +222,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 
     // Retry briefly on Windows where antivirus or watchers transiently lock files.
+    // Never remove_file(path) first — fs::rename replaces atomically via MoveFileExW.
     let mut last_err = None;
     for attempt in 0..3 {
         match fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
             Err(err) => {
-                #[cfg(windows)]
-                {
-                    let _ = fs::remove_file(path);
-                    if fs::rename(&tmp, path).is_ok() {
-                        return Ok(());
-                    }
-                }
                 last_err = Some(err);
                 if attempt < 2 {
                     thread::sleep(Duration::from_millis(50));

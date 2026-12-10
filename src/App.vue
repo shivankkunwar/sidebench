@@ -5,7 +5,9 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import SpacesRail from "./components/SpacesRail.vue";
 import SplitTree from "./components/SplitTree.vue";
 import ReviewRoom from "./components/ReviewRoom.vue";
-import { matchAppAction, modLabel } from "./lib/keymap";
+import QuickOpen from "./components/QuickOpen.vue";
+import WorkspaceSearch from "./components/WorkspaceSearch.vue";
+import { matchAppAction } from "./lib/keymap";
 import { configureTerminals, disposeRemovedTerminals } from "./lib/terminals";
 import type {
   AgentState,
@@ -26,13 +28,13 @@ import type {
 const layout = ref<LayoutState | null>(null);
 const bootInfo = ref<BootInfo | null>(null);
 const drawerOpen = ref(false);
+const quickOpenVisible = ref(false);
+const searchVisible = ref(false);
 const toastText = ref<string | null>(null);
 const firstPaintMs = ref<number | null>(null);
-const lastToggleMs = ref<number | null>(null);
 
 const reviewRef = ref<InstanceType<typeof ReviewRoom> | null>(null);
 
-// Keep large repo lists in shallowRef so Vue never wraps thousands of rows in deep Proxies.
 const spaceStatuses = shallowRef<Record<number, RepoStatus>>({});
 const spaceCommits = shallowRef<Record<number, CommitRow[]>>({});
 const spaceBranches = shallowRef<Record<number, BranchInfo[]>>({});
@@ -44,7 +46,6 @@ const livePorts = ref<Record<number, number[]>>({});
 
 const isMac = computed(() => bootInfo.value?.os === "macos");
 const newSpaceHint = computed(() => (isMac.value ? "⌘N" : "Ctrl+Shift+N"));
-const roomHint = computed(() => `${modLabel(isMac.value)}\``);
 
 const activeSpace = computed<Space | null>(() => {
   if (!layout.value) return null;
@@ -151,7 +152,6 @@ async function refreshAllSpacesStatus() {
 }
 
 async function dispatch(op: LayoutOp) {
-  const t0 = performance.now();
   const next = await invoke<LayoutState>("layout_apply", { op });
   layout.value = next;
 
@@ -162,9 +162,6 @@ async function dispatch(op: LayoutOp) {
   disposeRemovedTerminals(live);
 
   if (op.type === "toggleRoom" || op.type === "setRoom" || op.type === "switchSpace") {
-    requestAnimationFrame(() => {
-      lastToggleMs.value = Number((performance.now() - t0).toFixed(2));
-    });
     if (activeSpace.value) {
       void refreshSpace(activeSpace.value, op.type === "switchSpace");
     }
@@ -180,15 +177,19 @@ async function addNewSpace() {
     title: "Select project folder",
   });
   if (typeof selected === "string" && selected.trim()) {
-    const parts = selected.replace(/[\\/]+$/, "").split(/[\\/]/);
-    const name = parts[parts.length - 1] || "workspace";
-    await dispatch({ type: "addSpace", name, cwd: selected });
+    await dispatch({ type: "addSpace", name: "", cwd: selected });
   }
 }
 
 function setRoom(room: Room) {
   if (!layout.value || layout.value.room === room) return;
   void dispatch({ type: "setRoom", room });
+}
+
+function openFileInReview(relPath: string, line?: number) {
+  void dispatch({ type: "setRoom", room: "review" }).then(() => {
+    void reviewRef.value?.openFileAt(relPath, line);
+  });
 }
 
 function normalizeLinkPath(rawPath: string, spaceCwd: string): string {
@@ -201,7 +202,7 @@ function normalizeLinkPath(rawPath: string, spaceCwd: string): string {
 }
 
 function onKeydownCapture(e: KeyboardEvent) {
-  if (!layout.value || !activeSpace.value) return;
+  if (e.repeat || !layout.value || !activeSpace.value) return;
   const action = matchAppAction(e, isMac.value, layout.value.room);
   if (!action) return;
 
@@ -213,9 +214,9 @@ function onKeydownCapture(e: KeyboardEvent) {
     void dispatch({ type: "toggleRoom" });
   } else if (action === "newSpace") {
     void addNewSpace();
-  } else if (action === "splitRight" && layout.value.room === "run") {
+  } else if (action === "splitRight") {
     void dispatch({ type: "splitPane", paneId: focused, axis: "row" });
-  } else if (action === "splitBottom" && layout.value.room === "run") {
+  } else if (action === "splitBottom") {
     void dispatch({ type: "splitPane", paneId: focused, axis: "column" });
   } else if (action === "closePane") {
     if (layout.value.room === "run") {
@@ -223,24 +224,36 @@ function onKeydownCapture(e: KeyboardEvent) {
     } else {
       reviewRef.value?.closeActiveTab();
     }
-  } else if (action === "toggleDrawer" && layout.value.room === "review") {
+  } else if (action === "toggleDrawer") {
     drawerOpen.value = !drawerOpen.value;
-  } else if (action === "saveFile" && layout.value.room === "review") {
+  } else if (action === "saveFile") {
     void reviewRef.value?.saveActive();
+  } else if (action === "quickOpen") {
+    searchVisible.value = false;
+    quickOpenVisible.value = !quickOpenVisible.value;
+  } else if (action === "searchWorkspace") {
+    quickOpenVisible.value = false;
+    searchVisible.value = !searchVisible.value;
   }
 }
 
 let portTimer: number | null = null;
+let pollingPorts = false;
 
 async function pollDetectedPorts() {
-  for (const [sid, set] of detectedPorts.entries()) {
-    const alive: number[] = [];
-    for (const port of set) {
-      const ok = await invoke<boolean>("port_open", { port });
-      if (ok) alive.push(port);
-      else set.delete(port);
+  if (pollingPorts) return;
+  pollingPorts = true;
+  try {
+    for (const [sid, set] of detectedPorts.entries()) {
+      const alive: number[] = [];
+      for (const port of set) {
+        const ok = await invoke<boolean>("port_open", { port });
+        if (ok) alive.push(port);
+      }
+      livePorts.value = { ...livePorts.value, [sid]: alive.sort((a, b) => a - b) };
     }
-    livePorts.value = { ...livePorts.value, [sid]: alive.sort((a, b) => a - b) };
+  } finally {
+    pollingPorts = false;
   }
 }
 
@@ -271,9 +284,11 @@ onMounted(async () => {
         const sid = spaceIdForPane(sessionId);
         if (sid === null) return;
         const set = detectedPorts.get(sid) ?? new Set<number>();
-        set.add(port);
-        detectedPorts.set(sid, set);
-        void pollDetectedPorts();
+        if (!set.has(port)) {
+          set.add(port);
+          detectedPorts.set(sid, set);
+          void pollDetectedPorts();
+        }
       },
       onOutputSettled: (sessionId) => {
         const sid = spaceIdForPane(sessionId);
@@ -285,10 +300,7 @@ onMounted(async () => {
         const sid = spaceIdForPane(sessionId);
         const space = layout.value?.spaces.find((s) => s.id === sid) ?? activeSpace.value;
         if (!space) return;
-        const rel = normalizeLinkPath(rawPath, space.cwd);
-        void dispatch({ type: "setRoom", room: "review" }).then(() => {
-          void reviewRef.value?.openFileAt(rel, line);
-        });
+        openFileInReview(normalizeLinkPath(rawPath, space.cwd), line);
       },
     },
   });
@@ -338,11 +350,12 @@ onUnmounted(() => {
             </span>
           </button>
         </div>
-        <span class="kbd mono">{{ roomHint }}</span>
+        <span class="kbd mono">Ctrl+`</span>
       </div>
 
-      <div class="group mono muted">
-        <span v-if="bootInfo">{{ bootInfo.os }}/{{ bootInfo.arch }}</span>
+      <div class="group">
+        <button class="top-btn mono" title="Quick Open" @click="quickOpenVisible = true">Files</button>
+        <button class="top-btn mono" title="Workspace Search" @click="searchVisible = true">Find</button>
       </div>
     </header>
 
@@ -409,11 +422,22 @@ onUnmounted(() => {
 
     <footer class="statusbar mono">
       <span>{{ activeSpace.cwd }}</span>
-      <span>
-        first paint {{ firstPaintMs ?? "—" }} ms
-        <template v-if="lastToggleMs !== null"> · switch {{ lastToggleMs }} ms</template>
-      </span>
+      <span>first paint {{ firstPaintMs ?? "—" }} ms</span>
     </footer>
+
+    <QuickOpen
+      :open="quickOpenVisible"
+      :files="spaceFiles[activeSpace.id] ?? []"
+      @close="quickOpenVisible = false"
+      @select="(p) => openFileInReview(p)"
+    />
+
+    <WorkspaceSearch
+      :open="searchVisible"
+      :cwd="activeSpace.cwd"
+      @close="searchVisible = false"
+      @select="(p, line) => openFileInReview(p, line)"
+    />
   </div>
 </template>
 
@@ -461,6 +485,22 @@ onUnmounted(() => {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--ink-secondary);
+}
+
+.top-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.top-btn:hover {
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
 }
 
 .seg {

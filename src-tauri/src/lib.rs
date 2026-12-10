@@ -60,7 +60,7 @@ fn layout_apply(app: State<'_, AppState>, op: LayoutOp) -> Result<LayoutState, S
 }
 
 #[tauri::command]
-fn pty_attach(
+async fn pty_attach(
     app: State<'_, AppState>,
     session_id: u32,
     cwd: String,
@@ -69,16 +69,20 @@ fn pty_attach(
     startup_cmd: Option<String>,
     on_data: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
+    let sessions = Arc::clone(&app.sessions);
     let sink = Arc::new(move |bytes: Vec<u8>| {
         let _ = on_data.send(InvokeResponseBody::Raw(bytes));
     });
-    app.sessions
-        .attach(session_id, &cwd, cols, rows, startup_cmd.as_deref(), sink)
+    tauri::async_runtime::spawn_blocking(move || {
+        sessions.attach(session_id, &cwd, cols, rows, startup_cmd.as_deref(), sink)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn pty_write(app: State<'_, AppState>, session_id: u32, data: Vec<u8>) -> Result<(), String> {
-    app.sessions.write(session_id, &data)
+fn pty_write(app: State<'_, AppState>, session_id: u32, data: Vec<u8>) -> bool {
+    app.sessions.write(session_id, data)
 }
 
 #[tauri::command]
@@ -288,7 +292,9 @@ pub fn run() {
                 .app_config_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("sidebench"));
             let layout_path = config_dir.join("layout.json");
-            let fallback_cwd = std::env::current_dir()
+            let fallback_cwd = app
+                .path()
+                .home_dir()
                 .ok()
                 .and_then(|p| p.to_str().map(String::from))
                 .unwrap_or_else(|| ".".to_string());

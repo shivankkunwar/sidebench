@@ -1,8 +1,9 @@
-//! Cross-platform PTY host with kill-on-close process tree containment.
+//! Cross-platform PTY host with non-blocking write queues and kill-on-close containment.
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -13,15 +14,29 @@ pub type OutputSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
 struct LiveSession {
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input_tx: Sender<Vec<u8>>,
     sink: Arc<Mutex<Option<OutputSink>>>,
     guard: ProcessGuard,
 }
 
 impl LiveSession {
+    fn is_alive(&self) -> bool {
+        self.master.lock().unwrap().is_some()
+    }
+
     fn kill(mut self) {
         *self.sink.lock().unwrap() = None;
+        #[cfg(unix)]
+        let fg_pgid = self
+            .master
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.process_group_leader());
         *self.master.lock().unwrap() = None;
+        #[cfg(unix)]
+        self.guard.terminate(fg_pgid);
+        #[cfg(not(unix))]
         self.guard.terminate();
     }
 }
@@ -37,7 +52,7 @@ impl SessionManager {
         Self::default()
     }
 
-    /// Idempotent attach: spawns a shell if none exists for `id`, otherwise swaps the output sink.
+    /// Idempotent attach: reuses live sessions, respawns exited ones.
     pub fn attach(
         &self,
         id: u32,
@@ -47,18 +62,25 @@ impl SessionManager {
         startup_cmd: Option<&str>,
         sink: OutputSink,
     ) -> Result<(), String> {
-        let mut map = self.sessions.lock().unwrap();
-        if let Some(existing) = map.get(&id) {
-            *existing.sink.lock().unwrap() = Some(sink);
-            if let Some(m) = existing.master.lock().unwrap().as_ref() {
-                let _ = m.resize(PtySize {
-                    rows: rows.max(2),
-                    cols: cols.max(10),
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
+        {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(existing) = map.get(&id) {
+                if existing.is_alive() {
+                    *existing.sink.lock().unwrap() = Some(sink);
+                    if let Some(m) = existing.master.lock().unwrap().as_ref() {
+                        let _ = m.resize(PtySize {
+                            rows: rows.max(2),
+                            cols: cols.max(10),
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        });
+                    }
+                    return Ok(());
+                }
+                if let Some(dead) = map.remove(&id) {
+                    dead.kill();
+                }
             }
-            return Ok(());
         }
 
         let pty_system = native_pty_system();
@@ -94,14 +116,23 @@ impl SessionManager {
             .master
             .try_clone_reader()
             .map_err(|e| format!("pty reader failed: {e}"))?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .map_err(|e| format!("pty writer failed: {e}"))?;
 
         let master_arc = Arc::new(Mutex::new(Some(pair.master)));
-        let writer_arc = Arc::new(Mutex::new(writer));
         let sink_arc = Arc::new(Mutex::new(Some(sink)));
+
+        // Dedicated per-session writer thread keeps pty_write non-blocking and ordered.
+        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            while let Ok(bytes) = input_rx.recv() {
+                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+        });
 
         // Drain PTY output continuously so Windows ConPTY never blocks on ClosePseudoConsole.
         let sink_reader = Arc::clone(&sink_arc);
@@ -119,14 +150,17 @@ impl SessionManager {
             }
         });
 
-        // Wait on child exit and drop master so ConPTY delivers EOF to the reader thread.
+        // Wait on child exit, drop master for ConPTY EOF, and notify the frontend.
         let master_waiter = Arc::clone(&master_arc);
+        let sink_waiter = Arc::clone(&sink_arc);
         thread::spawn(move || {
             let _ = child.wait();
             *master_waiter.lock().unwrap() = None;
+            if let Some(cb) = sink_waiter.lock().unwrap().as_ref() {
+                cb(b"\r\n\x1b[90m[process exited \xE2\x80\x94 press Enter to restart]\x1b[0m\r\n".to_vec());
+            }
         });
 
-        // Optional pinned startup command (e.g. `claude` -> `claude --continue`, or `npm run dev`).
         if let Some(raw_cmd) = startup_cmd {
             let trimmed = raw_cmd.trim();
             if !trimmed.is_empty() {
@@ -135,17 +169,16 @@ impl SessionManager {
                 } else {
                     trimmed.to_string()
                 };
-                let line = format!("{restored}\r");
-                let _ = writer_arc.lock().unwrap().write_all(line.as_bytes());
-                let _ = writer_arc.lock().unwrap().flush();
+                let _ = input_tx.send(format!("{restored}\r").into_bytes());
             }
         }
 
+        let mut map = self.sessions.lock().unwrap();
         map.insert(
             id,
             LiveSession {
                 master: master_arc,
-                writer: writer_arc,
+                input_tx,
                 sink: sink_arc,
                 guard,
             },
@@ -153,14 +186,16 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn write(&self, id: u32, bytes: &[u8]) -> Result<(), String> {
+    /// Non-blocking enqueue onto the session's writer thread. Returns `false` if session exited.
+    pub fn write(&self, id: u32, bytes: Vec<u8>) -> bool {
         let map = self.sessions.lock().unwrap();
         let Some(sess) = map.get(&id) else {
-            return Ok(());
+            return false;
         };
-        let mut w = sess.writer.lock().unwrap();
-        w.write_all(bytes).map_err(|e| format!("pty write failed: {e}"))?;
-        w.flush().map_err(|e| format!("pty flush failed: {e}"))
+        if !sess.is_alive() {
+            return false;
+        }
+        sess.input_tx.send(bytes).is_ok()
     }
 
     pub fn resize(&self, id: u32, cols: u16, rows: u16) -> Result<(), String> {
@@ -206,7 +241,6 @@ impl Drop for SessionManager {
     }
 }
 
-/// Checks whether a local dev server port is accepting connections on IPv4 or IPv6 loopback.
 pub fn port_open(port: u16) -> bool {
     let timeout = Duration::from_millis(60);
     let addrs = [
@@ -218,22 +252,19 @@ pub fn port_open(port: u16) -> bool {
         .any(|addr| TcpStream::connect_timeout(addr, timeout).is_ok())
 }
 
-/// On macOS GUI bundles, inherit the user's login-shell PATH once so Homebrew git/formatters resolve.
+/// On macOS GUI bundles, inherit login-shell PATH via `/usr/bin/printenv PATH` (works on zsh, bash, and fish).
 pub fn hydrate_macos_path() {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
         if let Ok(out) = Command::new(shell)
-            .args(["-ilc", "printf '__SB_PATH__%s__SB_PATH__' \"$PATH\""])
+            .args(["-ilc", "/usr/bin/printenv PATH"])
             .output()
         {
             if let Ok(text) = String::from_utf8(out.stdout) {
-                if let Some(rest) = text.split("__SB_PATH__").nth(1) {
-                    if !rest.is_empty() {
-                        // Safe here: called once on the main thread before spawning worker threads.
-                        unsafe { std::env::set_var("PATH", rest) };
-                    }
+                if let Some(path_line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
+                    unsafe { std::env::set_var("PATH", path_line.trim()) };
                 }
             }
         }
@@ -346,15 +377,28 @@ impl ProcessGuard {
         }
     }
 
-    fn terminate(&mut self) {
+    fn terminate(&mut self, fg_pgid: Option<i32>) {
+        let mut groups = Vec::new();
         if let Some(pgid) = self.pid.take() {
-            unsafe {
-                libc::killpg(pgid, libc::SIGHUP);
+            groups.push(pgid);
+        }
+        if let Some(fg) = fg_pgid {
+            if fg > 0 && !groups.contains(&fg) {
+                groups.push(fg);
             }
+        }
+        for &g in &groups {
+            unsafe {
+                libc::killpg(g, libc::SIGHUP);
+            }
+        }
+        if !groups.is_empty() {
             thread::spawn(move || {
                 thread::sleep(Duration::from_secs(2));
-                unsafe {
-                    libc::killpg(pgid, libc::SIGKILL);
+                for g in groups {
+                    unsafe {
+                        libc::killpg(g, libc::SIGKILL);
+                    }
                 }
             });
         }
@@ -364,7 +408,7 @@ impl ProcessGuard {
 #[cfg(unix)]
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        self.terminate();
+        self.terminate(None);
     }
 }
 
@@ -389,21 +433,25 @@ mod tests {
         while std::time::Instant::now() < deadline {
             if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(150)) {
                 let text = String::from_utf8_lossy(&chunk);
-                // Windows ConPTY asks the terminal for cursor position (\x1b[6n) at startup.
                 if text.contains("\x1b[6n") {
-                    let _ = mgr.write(101, b"\x1b[1;1R");
+                    let _ = mgr.write(101, b"\x1b[1;1R".to_vec());
                 }
                 collected.push_str(&text);
-                if !sent_echo && (collected.contains('>') || collected.contains('$') || collected.contains('%') || collected.contains('#')) {
+                if !sent_echo
+                    && (collected.contains('>')
+                        || collected.contains('$')
+                        || collected.contains('%')
+                        || collected.contains('#'))
+                {
                     sent_echo = true;
-                    let _ = mgr.write(101, b"echo SIDEBENCH_OK\r");
+                    let _ = mgr.write(101, b"echo SIDEBENCH_OK\r".to_vec());
                 }
                 if collected.contains("SIDEBENCH_OK") {
                     break;
                 }
             } else if !sent_echo && collected.len() > 4 {
                 sent_echo = true;
-                let _ = mgr.write(101, b"echo SIDEBENCH_OK\r");
+                let _ = mgr.write(101, b"echo SIDEBENCH_OK\r".to_vec());
             }
         }
         mgr.kill(101);

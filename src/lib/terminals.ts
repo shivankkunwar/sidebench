@@ -16,12 +16,16 @@ export interface TerminalEvents {
 interface ManagedTerminal {
   id: number;
   spaceId: SpaceId;
+  cwd: string;
+  startupCmd?: string;
   term: Terminal;
   fit: FitAddon;
   host: HTMLDivElement;
   webgl: WebglAddon | null;
   attached: boolean;
+  exited: boolean;
   visible: boolean;
+  lastUsed: number;
   idleTimer: number | null;
   settleTimer: number | null;
   recentText: string;
@@ -29,9 +33,8 @@ interface ManagedTerminal {
 
 const MAX_WEBGL_CONTEXTS = 12;
 const PORT_RE = /(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})/gi;
-// Accepts Windows drive prefix (C:\foo\bar.ts:12:3) and POSIX relative/absolute paths.
 const FILE_LINK_RE = /((?:[A-Za-z]:\\|\.{0,2}\/)?[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,8}):(\d+)(?::(\d+))?/g;
-const WAITING_PROMPT_RE = /(?:[?❯>]\s*$|\(y\/n\)|press enter|allow once|approve)/i;
+const WAITING_PROMPT_RE = /(\(y\/n\)|press enter|allow once|approve\?|continue\?)/i;
 
 const OLED_THEME = {
   background: "#121212",
@@ -76,16 +79,25 @@ export function configureTerminals(opts: {
   eventsHandler = opts.events;
 }
 
-function activeWebglCount(): number {
+function evictHiddenWebglIfNeeded() {
   let count = 0;
+  let oldestHidden: ManagedTerminal | null = null;
   for (const m of pool.values()) {
-    if (m.webgl) count++;
+    if (m.webgl) {
+      count++;
+      if (!m.visible && (!oldestHidden || m.lastUsed < oldestHidden.lastUsed)) {
+        oldestHidden = m;
+      }
+    }
   }
-  return count;
+  if (count >= MAX_WEBGL_CONTEXTS && oldestHidden) {
+    disableWebgl(oldestHidden);
+  }
 }
 
 function enableWebgl(m: ManagedTerminal) {
-  if (m.webgl || !m.visible || activeWebglCount() >= MAX_WEBGL_CONTEXTS) return;
+  if (m.webgl || !m.visible) return;
+  evictHiddenWebglIfNeeded();
   try {
     const addon = new WebglAddon();
     addon.onContextLoss(() => {
@@ -95,7 +107,6 @@ function enableWebgl(m: ManagedTerminal) {
     m.term.loadAddon(addon);
     m.webgl = addon;
   } catch {
-    // WebKitGTK / headless fallback: keep xterm DOM renderer.
     m.webgl = null;
   }
 }
@@ -119,6 +130,12 @@ function scanOutput(m: ManagedTerminal, chunk: Uint8Array) {
   const decoded = stripAnsi(new TextDecoder().decode(chunk));
   if (!decoded) return;
 
+  if (decoded.includes("[process exited")) {
+    m.exited = true;
+    eventsHandler.onAgentState(m.id, "idle");
+    return;
+  }
+
   m.recentText = (m.recentText + decoded).slice(-1200);
 
   PORT_RE.lastIndex = 0;
@@ -130,7 +147,10 @@ function scanOutput(m: ManagedTerminal, chunk: Uint8Array) {
     }
   }
 
-  eventsHandler.onAgentState(m.id, "working");
+  // Only treat multi-character output bursts as working, not single echoed keystrokes.
+  if (decoded.length > 3) {
+    eventsHandler.onAgentState(m.id, "working");
+  }
 
   if (m.settleTimer !== null) window.clearTimeout(m.settleTimer);
   m.settleTimer = window.setTimeout(() => {
@@ -146,6 +166,31 @@ function scanOutput(m: ManagedTerminal, chunk: Uint8Array) {
       eventsHandler.onAgentState(m.id, "idle");
     }
   }, 1500);
+}
+
+async function attachPty(m: ManagedTerminal, startupCmd?: string) {
+  m.attached = true;
+  m.exited = false;
+  const channel = new Channel<ArrayBuffer>();
+  channel.onmessage = (buf) => {
+    const bytes = new Uint8Array(buf);
+    m.term.write(bytes);
+    scanOutput(m, bytes);
+  };
+  const cols = m.term.cols || 80;
+  const rows = m.term.rows || 24;
+  try {
+    await invoke("pty_attach", {
+      sessionId: m.id,
+      cwd: m.cwd,
+      cols,
+      rows,
+      startupCmd: startupCmd ?? null,
+      onData: channel,
+    });
+  } catch (err) {
+    m.term.writeln(`\r\n[sidebench] PTY unavailable: ${String(err)}`);
+  }
 }
 
 async function createManaged(
@@ -164,7 +209,6 @@ async function createManaged(
     fontFamily: '"JetBrains Mono", "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace',
     fontSize: 12.5,
     lineHeight: 1.32,
-    macOptionIsMeta: true,
     scrollback: 5000,
     theme: OLED_THEME,
   });
@@ -177,7 +221,6 @@ async function createManaged(
     return matchAppAction(e, isMacPlatform, activeRoomGetter()) === null;
   });
 
-  // Register clickable file:line:col links in terminal output.
   term.registerLinkProvider({
     provideLinks(lineNumber, callback) {
       const line = term.buffer.active.getLine(lineNumber - 1);
@@ -209,12 +252,16 @@ async function createManaged(
   const m: ManagedTerminal = {
     id,
     spaceId,
+    cwd,
+    startupCmd,
     term,
     fit,
     host,
     webgl: null,
     attached: false,
+    exited: false,
     visible: false,
+    lastUsed: Date.now(),
     idleTimer: null,
     settleTimer: null,
     recentText: "",
@@ -227,13 +274,20 @@ async function createManaged(
   // Wire input BEFORE pty_attach so Windows ConPTY cursor queries get answered immediately.
   const encoder = new TextEncoder();
   term.onData((data) => {
+    if (m.exited) {
+      if (data === "\r" || data === "\n") {
+        void attachPty(m);
+      }
+      return;
+    }
     const bytes = Array.from(encoder.encode(data));
-    void invoke("pty_write", { sessionId: id, data: bytes });
+    void invoke<boolean>("pty_write", { sessionId: id, data: bytes }).then((ok) => {
+      if (!ok) m.exited = true;
+    });
   });
 
   pool.set(id, m);
 
-  // Wait for fonts before opening xterm so character cell metrics are accurate.
   if (document.fonts?.ready) {
     await document.fonts.ready;
   }
@@ -264,34 +318,13 @@ export async function mountTerminal(opts: {
 
   m.visible = opts.visible;
   if (opts.visible) {
+    m.lastUsed = Date.now();
     enableWebgl(m);
     fitTerminal(opts.id);
-  } else {
-    disableWebgl(m);
   }
 
   if (!m.attached) {
-    m.attached = true;
-    const channel = new Channel<ArrayBuffer>();
-    channel.onmessage = (buf) => {
-      const bytes = new Uint8Array(buf);
-      m!.term.write(bytes);
-      scanOutput(m!, bytes);
-    };
-    const cols = m.term.cols || 80;
-    const rows = m.term.rows || 24;
-    try {
-      await invoke("pty_attach", {
-        sessionId: opts.id,
-        cwd: opts.cwd,
-        cols,
-        rows,
-        startupCmd: opts.startupCmd ?? null,
-        onData: channel,
-      });
-    } catch (err) {
-      m.term.writeln(`\r\n[sidebench] PTY unavailable: ${String(err)}`);
-    }
+    await attachPty(m, opts.startupCmd);
   }
 }
 
@@ -300,10 +333,9 @@ export function setTerminalVisibility(id: number, visible: boolean) {
   if (!m) return;
   m.visible = visible;
   if (visible) {
+    m.lastUsed = Date.now();
     enableWebgl(m);
     requestAnimationFrame(() => fitTerminal(id));
-  } else {
-    disableWebgl(m);
   }
 }
 
@@ -329,7 +361,6 @@ export function focusTerminal(id: number) {
 
 export function disposeRemovedTerminals(liveIds: Set<number>) {
   for (const [id, m] of pool.entries()) {
-    // Negative / high quick-shell IDs (>= 1_000_000) are managed separately.
     if (id >= 1_000_000) continue;
     if (!liveIds.has(id)) {
       if (m.idleTimer !== null) window.clearTimeout(m.idleTimer);

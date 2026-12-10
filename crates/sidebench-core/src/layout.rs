@@ -137,9 +137,15 @@ pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
 
 pub fn load_or_default(path: &Path, fallback_cwd: &str) -> LayoutState {
     if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(mut state) = serde_json::from_str::<LayoutState>(&raw) {
-            state.repair_after_load();
-            return state;
+        match serde_json::from_str::<LayoutState>(&raw) {
+            Ok(mut state) => {
+                state.repair_after_load();
+                return state;
+            }
+            Err(_) => {
+                // Preserve unreadable layout instead of silently overwriting it on next save.
+                let _ = fs::rename(path, path.with_extension("json.bad"));
+            }
         }
     }
     LayoutState::with_initial_cwd(fallback_cwd)
@@ -153,12 +159,8 @@ pub fn save(path: &Path, state: &LayoutState) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json)?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        // Windows rename can fail if destination exists on older filesystems; remove and retry.
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|_| err)?;
-    }
-    Ok(())
+    // Rust's fs::rename replaces existing files atomically; never delete destination before rename.
+    fs::rename(&tmp, path)
 }
 
 fn folder_name(cwd: &str) -> String {
