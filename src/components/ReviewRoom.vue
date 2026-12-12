@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { ask } from "@tauri-apps/plugin-dialog";
 import ChangesPanel from "./ChangesPanel.vue";
 import GitGraph from "./GitGraph.vue";
 import ExplorerTree from "./ExplorerTree.vue";
@@ -52,17 +53,32 @@ const conflict = ref<{ diskText: string; diskHash: string } | null>(null);
 const editorSlot = ref<HTMLElement | null>(null);
 const drawerSlot = ref<HTMLElement | null>(null);
 
-// Keep imperative CodeMirror instance outside Vue reactivity.
+// Keep imperative CodeMirror instance and unsaved drafts outside Vue reactivity.
 let activeEditor: ActiveEditorHandle | null = null;
 let activeMeta: DocumentSnapshot | null = null;
+let loadedKey: string | null = null;
+let loadGen = 0;
+const drafts = new Map<string, string>();
 
 const activeTab = computed(() => tabs.value.find((t) => t.key === activeTabKey.value) ?? null);
 const quickShellId = computed(() => 1_000_000 + props.space.id);
 
+function persistCurrentDraft() {
+  if (!activeEditor || !loadedKey) return;
+  const tab = tabs.value.find((t) => t.key === loadedKey);
+  if (tab && tab.dirty) {
+    drafts.set(loadedKey, activeEditor.getText());
+  } else {
+    drafts.delete(loadedKey);
+  }
+}
+
 function destroyEditor() {
+  persistCurrentDraft();
   activeEditor?.destroy();
   activeEditor = null;
   activeMeta = null;
+  loadedKey = null;
   conflict.value = null;
   if (editorSlot.value) editorSlot.value.replaceChildren();
 }
@@ -74,7 +90,7 @@ async function openTab(path: string, mode: "file" | "diff" | "staged", pin: bool
     if (pin) existing.preview = false;
     if (line) existing.line = line;
     activeTabKey.value = key;
-    if (line && activeEditor) activeEditor.jumpToLine(line);
+    if (line && activeEditor && loadedKey === key) activeEditor.jumpToLine(line);
     return;
   }
 
@@ -89,9 +105,19 @@ async function openTab(path: string, mode: "file" | "diff" | "staged", pin: bool
   activeTabKey.value = key;
 }
 
-function closeTab(key: string) {
+async function closeTab(key: string) {
   const idx = tabs.value.findIndex((t) => t.key === key);
   if (idx === -1) return;
+  const tab = tabs.value[idx];
+  if (tab.dirty) {
+    const discard = await ask(`Close "${tab.path}" and discard unsaved edits?`, {
+      title: "Unsaved changes",
+      kind: "warning",
+    });
+    if (!discard) return;
+  }
+  drafts.delete(key);
+  if (loadedKey === key) loadedKey = null;
   tabs.value.splice(idx, 1);
   if (activeTabKey.value === key) {
     activeTabKey.value = tabs.value[Math.min(idx, tabs.value.length - 1)]?.key ?? null;
@@ -99,6 +125,7 @@ function closeTab(key: string) {
 }
 
 async function loadActiveTab() {
+  const gen = ++loadGen;
   destroyEditor();
   const tab = activeTab.value;
   if (!tab || !editorSlot.value) return;
@@ -109,21 +136,27 @@ async function loadActiveTab() {
         cwd: props.space.cwd,
         relPath: tab.path,
       });
+      if (gen !== loadGen || !editorSlot.value) return;
+      const draft = drafts.get(tab.key);
       activeMeta = snap;
+      loadedKey = tab.key;
       activeEditor = mountSingleEditor({
         parent: editorSlot.value,
         path: tab.path,
-        text: snap.text,
+        text: draft ?? snap.text,
+        cleanText: snap.text,
         readonly: snap.readonly,
         line: tab.line,
         onDirty: (dirty) => {
           tab.dirty = dirty;
           if (dirty) tab.preview = false;
+          else drafts.delete(tab.key);
         },
       });
+      tab.dirty = draft !== undefined && draft !== snap.text;
     } else if (tab.mode === "diff") {
       const [indexBlob, workSnap] = await Promise.all([
-        invoke<string | null>("git_blob", { cwd: props.space.cwd, revSpec: `:${tab.path}` }),
+        invoke<string | null>("git_blob", { cwd: props.space.cwd, revSpec: `:./${tab.path}` }),
         invoke<DocumentSnapshot>("doc_open", { cwd: props.space.cwd, relPath: tab.path }).catch(
           (): DocumentSnapshot => ({
             path: tab.path,
@@ -135,24 +168,32 @@ async function loadActiveTab() {
           })
         ),
       ]);
+      if (gen !== loadGen || !editorSlot.value) return;
+      const draft = drafts.get(tab.key);
       activeMeta = workSnap;
+      loadedKey = tab.key;
       activeEditor = mountMergeEditor({
         parent: editorSlot.value,
         path: tab.path,
         leftText: indexBlob ?? "",
-        rightText: workSnap.text,
+        rightText: draft ?? workSnap.text,
+        cleanRightText: workSnap.text,
         rightReadonly: workSnap.readonly,
         line: tab.line,
         onDirty: (dirty) => {
           tab.dirty = dirty;
           if (dirty) tab.preview = false;
+          else drafts.delete(tab.key);
         },
       });
+      tab.dirty = draft !== undefined && draft !== workSnap.text;
     } else {
       const [headBlob, indexBlob] = await Promise.all([
-        invoke<string | null>("git_blob", { cwd: props.space.cwd, revSpec: `HEAD:${tab.path}` }),
-        invoke<string | null>("git_blob", { cwd: props.space.cwd, revSpec: `:${tab.path}` }),
+        invoke<string | null>("git_blob", { cwd: props.space.cwd, revSpec: `HEAD:./${tab.path}` }),
+        invoke<string | null>("git_blob", { cwd: props.space.cwd, revSpec: `:./${tab.path}` }),
       ]);
+      if (gen !== loadGen || !editorSlot.value) return;
+      loadedKey = tab.key;
       activeEditor = mountMergeEditor({
         parent: editorSlot.value,
         path: tab.path,
@@ -164,42 +205,52 @@ async function loadActiveTab() {
       });
     }
   } catch (err) {
-    emit("toast", `Open failed: ${String(err)}`);
+    if (gen === loadGen) {
+      emit("toast", `Open failed: ${String(err)}`);
+    }
   }
 }
 
 async function saveActive(force = false) {
   const tab = activeTab.value;
   if (!tab || !activeEditor || !activeMeta || activeMeta.readonly || tab.mode === "staged") return;
-  const outcome = await invoke<SaveOutcome>("doc_save", {
-    cwd: props.space.cwd,
-    relPath: tab.path,
-    text: activeEditor.getText(),
-    expectedHash: force ? null : activeMeta.hash,
-    eol: activeMeta.eol,
-    hasBom: activeMeta.hasBom,
-    format: true,
-  });
+  try {
+    const outcome = await invoke<SaveOutcome>("doc_save", {
+      cwd: props.space.cwd,
+      relPath: tab.path,
+      text: activeEditor.getText(),
+      expectedHash: force ? null : activeMeta.hash,
+      eol: activeMeta.eol,
+      hasBom: activeMeta.hasBom,
+      format: true,
+    });
 
-  if (outcome.status === "conflict") {
-    conflict.value = { diskText: outcome.diskText, diskHash: outcome.diskHash };
-    return;
-  }
+    if (outcome.status === "conflict") {
+      conflict.value = { diskText: outcome.diskText, diskHash: outcome.diskHash };
+      return;
+    }
 
-  conflict.value = null;
-  activeMeta.hash = outcome.hash;
-  if (outcome.formatted && outcome.text !== activeEditor.getText()) {
-    activeEditor.setRightText(outcome.text);
+    conflict.value = null;
+    activeMeta.hash = outcome.hash;
+    if (outcome.formatted && outcome.text !== activeEditor.getText()) {
+      activeEditor.setRightText(outcome.text);
+    }
+    activeEditor.markClean(outcome.text);
+    drafts.delete(tab.key);
+    tab.dirty = false;
+    emit("toast", outcome.formatted ? `Saved + formatted ${tab.path}` : `Saved ${tab.path}`);
+    emit("refreshAll");
+  } catch (err) {
+    emit("toast", `Save failed: ${String(err)}`);
   }
-  tab.dirty = false;
-  emit("toast", outcome.formatted ? `Saved + formatted ${tab.path}` : `Saved ${tab.path}`);
-  emit("refreshAll");
 }
 
 function acceptDiskVersion() {
   if (!conflict.value || !activeEditor || !activeMeta || !activeTab.value) return;
   activeEditor.setRightText(conflict.value.diskText);
+  activeEditor.markClean(conflict.value.diskText);
   activeMeta.hash = conflict.value.diskHash;
+  drafts.delete(activeTab.value.key);
   activeTab.value.dirty = false;
   conflict.value = null;
 }
@@ -209,23 +260,28 @@ async function stageCurrentHunk() {
   if (!tab || !activeEditor || tab.mode !== "diff") return;
   const nextIndex = activeEditor.buildNextIndexAfterStageFirstHunk();
   if (nextIndex === null) return;
-  await invoke("git_set_index", {
-    cwd: props.space.cwd,
-    relPath: tab.path,
-    content: nextIndex,
-  });
-  activeEditor.setLeftText(nextIndex);
-  emit("toast", `Staged hunk in ${tab.path}`);
-  emit("refreshAll");
+  try {
+    await invoke("git_set_index", {
+      cwd: props.space.cwd,
+      relPath: tab.path,
+      content: nextIndex,
+    });
+    activeEditor.setLeftText(nextIndex);
+    emit("toast", `Staged hunk in ${tab.path}`);
+    emit("refreshAll");
+  } catch (err) {
+    emit("toast", `Stage hunk failed: ${String(err)}`);
+  }
 }
 
-async function runGitAction(fn: () => Promise<unknown>, okMsg: string) {
+async function runGitAction(fn: () => Promise<unknown>, okMsg: string, onSuccess?: () => void) {
   busy.value = true;
   try {
     await fn();
+    onSuccess?.();
     emit("toast", okMsg);
     emit("refreshAll");
-    if (activeTab.value && activeTab.value.mode !== "file") {
+    if (activeTab.value && activeTab.value.mode !== "file" && !activeTab.value.dirty) {
       await loadActiveTab();
     }
   } catch (err) {
@@ -236,10 +292,14 @@ async function runGitAction(fn: () => Promise<unknown>, okMsg: string) {
 }
 
 async function handleCreateEntry(relPath: string, isDir: boolean) {
-  await invoke("doc_create", { cwd: props.space.cwd, relPath, isDir });
-  emit("refreshAll");
-  if (!isDir) {
-    await openTab(relPath, "file", true);
+  try {
+    await invoke("doc_create", { cwd: props.space.cwd, relPath, isDir });
+    emit("refreshAll");
+    if (!isDir) {
+      await openTab(relPath, "file", true);
+    }
+  } catch (err) {
+    emit("toast", `Create failed: ${String(err)}`);
   }
 }
 
@@ -265,6 +325,7 @@ async function syncDrawerTerminal() {
 
 watch(activeTabKey, () => void loadActiveTab());
 watch(() => props.space.id, () => {
+  drafts.clear();
   tabs.value = [];
   activeTabKey.value = null;
   destroyEditor();
@@ -272,12 +333,11 @@ watch(() => props.space.id, () => {
 });
 watch([() => props.drawerOpen, () => props.visible], () => void syncDrawerTerminal());
 
-// Expose helpers for App.vue global shortcuts (Mod+S, Mod+P, file links).
 defineExpose({
   openFileAt: (path: string, line?: number) => openTab(path, "file", true, line),
   saveActive: () => saveActive(false),
   closeActiveTab: () => {
-    if (activeTabKey.value) closeTab(activeTabKey.value);
+    if (activeTabKey.value) void closeTab(activeTabKey.value);
   },
 });
 
@@ -322,7 +382,7 @@ onUnmounted(() => {
             @stage="(p) => runGitAction(() => invoke('git_stage', { cwd: space.cwd, relPath: p }), `Staged ${p}`)"
             @unstage="(p) => runGitAction(() => invoke('git_unstage', { cwd: space.cwd, relPath: p }), `Unstaged ${p}`)"
             @discard="(f: ChangedFile) => runGitAction(() => invoke('git_discard', { cwd: space.cwd, relPath: f.path, untracked: f.untracked }), `Discarded ${f.path}`)"
-            @commit="(msg) => runGitAction(() => invoke('git_commit', { cwd: space.cwd, message: msg }), 'Committed')"
+            @commit="(msg, onOk) => runGitAction(() => invoke('git_commit', { cwd: space.cwd, message: msg }), 'Committed', onOk)"
             @refresh="emit('refreshAll')"
           />
           <GitGraph

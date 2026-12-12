@@ -27,6 +27,8 @@ const emit = defineEmits<{
 }>();
 
 const slotRef = ref<HTMLElement | null>(null);
+const pinning = ref(false);
+const pinDraft = ref("claude");
 let observer: ResizeObserver | null = null;
 let rafId: number | null = null;
 
@@ -43,13 +45,15 @@ function togglePin() {
     emit("pin", props.paneId, null);
     return;
   }
-  const cmd = window.prompt(
-    "Pin command to auto-run on reopen (use 'claude' for claude --continue):",
-    "claude"
-  );
-  if (cmd && cmd.trim()) {
-    emit("pin", props.paneId, cmd.trim());
+  pinDraft.value = "claude";
+  pinning.value = !pinning.value;
+}
+
+function submitPin() {
+  if (pinDraft.value.trim()) {
+    emit("pin", props.paneId, pinDraft.value.trim());
   }
+  pinning.value = false;
 }
 
 onMounted(async () => {
@@ -109,6 +113,15 @@ onUnmounted(() => {
         </span>
       </div>
       <div class="pane-actions">
+        <input
+          v-if="pinning"
+          v-model="pinDraft"
+          class="pin-input mono"
+          autofocus
+          placeholder="claude or npm run dev"
+          @keydown.enter.stop="submitPin"
+          @keydown.escape.stop="pinning = false"
+        />
         <button class="bar-btn" title="Pin startup command" @click.stop="togglePin">
           {{ pinnedCmd ? "Unpin" : "Pin" }}
         </button>
@@ -194,6 +207,18 @@ onUnmounted(() => {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--ink-primary);
+}
+
+.pin-input {
+  width: 130px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 10.5px;
+  outline: none;
 }
 
 .pane-actions {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { BranchInfo, CommitRow, SyncOp } from "../lib/types";
 
 const props = defineProps<{
@@ -22,8 +22,37 @@ const viewHeight = ref(260);
 const listRef = ref<HTMLElement | null>(null);
 const branchMenuOpen = ref(false);
 const newBranchName = ref("");
+let resizeObserver: ResizeObserver | null = null;
 
 const LANE_COLORS = ["#ececec", "#7ec699", "#e5c07b", "#7aa2f7", "#e06c75"];
+
+const maxLane = computed(() => {
+  let max = 0;
+  for (const c of props.commits) {
+    if (c.lane > max) max = c.lane;
+    for (const pl of c.parentLanes) {
+      if (pl > max) max = pl;
+    }
+  }
+  return max;
+});
+
+const svgWidth = computed(() => Math.max(44, 16 + (maxLane.value + 1) * 10));
+
+onMounted(() => {
+  if (!listRef.value) return;
+  viewHeight.value = listRef.value.clientHeight || 260;
+  resizeObserver = new ResizeObserver(() => {
+    if (listRef.value) {
+      viewHeight.value = listRef.value.clientHeight || 260;
+    }
+  });
+  resizeObserver.observe(listRef.value);
+});
+
+onUnmounted(() => {
+  resizeObserver?.disconnect();
+});
 
 const visibleWindow = computed(() => {
   const start = Math.max(0, Math.floor(scrollTop.value / ROW_HEIGHT) - 4);
@@ -107,7 +136,13 @@ function createBranch() {
             :style="{ height: `${ROW_HEIGHT}px` }"
             :title="`${c.shortHash} · ${c.author} · ${c.relativeTime}\n${c.subject}`"
           >
-            <svg class="lane-svg" width="44" :height="ROW_HEIGHT" viewBox="0 0 44 24">
+            <svg
+              class="lane-svg"
+              :width="svgWidth"
+              :height="ROW_HEIGHT"
+              :style="{ flex: `0 0 ${svgWidth}px` }"
+              :viewBox="`0 0 ${svgWidth} 24`"
+            >
               <line
                 v-for="(pl, idx) in c.parentLanes"
                 :key="idx"

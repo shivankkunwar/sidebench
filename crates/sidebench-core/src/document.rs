@@ -49,38 +49,23 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn strip_win_prefix(p: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = p.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    p
-}
-
 fn resolve_inside(root: &str, rel_path: &str) -> Result<PathBuf, String> {
-    let root_canon = strip_win_prefix(
-        fs::canonicalize(root).map_err(|e| format!("invalid workspace root: {e}"))?,
-    );
+    let root_canon =
+        fs::canonicalize(root).map_err(|e| format!("invalid workspace root: {e}"))?;
     let candidate = root_canon.join(rel_path);
     if candidate.exists() {
-        let canon = strip_win_prefix(
-            fs::canonicalize(&candidate).map_err(|e| format!("cannot resolve {rel_path}: {e}"))?,
-        );
+        let canon =
+            fs::canonicalize(&candidate).map_err(|e| format!("cannot resolve {rel_path}: {e}"))?;
         if !canon.starts_with(&root_canon) {
             return Err("path escapes workspace root".into());
         }
         Ok(canon)
     } else {
-        // New file: validate its existing ancestor does not escape workspace root.
         let mut cur = candidate.as_path();
         while let Some(parent) = cur.parent() {
             if parent.exists() {
-                let canon_parent = strip_win_prefix(
-                    fs::canonicalize(parent).map_err(|e| format!("invalid parent: {e}"))?,
-                );
+                let canon_parent =
+                    fs::canonicalize(parent).map_err(|e| format!("invalid parent: {e}"))?;
                 if !canon_parent.starts_with(&root_canon) {
                     return Err("path escapes workspace root".into());
                 }
@@ -245,7 +230,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn try_format(root: &str, rel_path: &str, text: &str) -> Option<String> {
     let ext = Path::new(rel_path).extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "rs" => run_formatter_stdin(root, "rustfmt", &["--emit=stdout"], text),
+        "rs" => run_formatter_stdin(root, "rustfmt", &["--edition", "2021", "--emit=stdout"], text),
         "go" => run_formatter_stdin(root, "gofmt", &[], text),
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "json" | "css" | "scss" | "html" | "vue" | "md" => {
             if let Some(biome) = local_node_bin(root, "biome") {

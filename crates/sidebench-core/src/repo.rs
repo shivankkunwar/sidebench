@@ -118,7 +118,7 @@ fn run_git_stdin(cwd: &str, args: &[&str], stdin_bytes: &[u8]) -> Result<Vec<u8>
 
 pub fn status(cwd: &str) -> Result<RepoStatus, String> {
     let out = git_cmd(cwd, true)
-        .args(["status", "--porcelain=v2", "-z", "--branch", "--no-renames"])
+        .args(["status", "--porcelain=v2", "-z", "--branch", "--no-renames", "-uall"])
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;
 
@@ -131,6 +131,23 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
             files: Vec::new(),
         });
     }
+
+    // When the Space is a subfolder inside a monorepo, strip its prefix from repo-root paths.
+    let prefix = git_cmd(cwd, true)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let strip_prefix = |p: &str| -> Option<String> {
+        if prefix.is_empty() {
+            Some(p.to_string())
+        } else {
+            p.strip_prefix(&prefix).map(String::from)
+        }
+    };
 
     let mut branch = String::new();
     let mut ahead = 0u32;
@@ -153,15 +170,16 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
             if let Some(b) = parts.next().and_then(|s| s.strip_prefix('-')) {
                 behind = b.parse().unwrap_or(0);
             }
-        } else if let Some(path) = line.strip_prefix("? ") {
-            files.push(ChangedFile {
-                path: path.to_string(),
-                staged: None,
-                unstaged: Some("?".into()),
-                untracked: true,
-            });
+        } else if let Some(raw_path) = line.strip_prefix("? ") {
+            if let Some(path) = strip_prefix(raw_path) {
+                files.push(ChangedFile {
+                    path,
+                    staged: None,
+                    unstaged: Some("?".into()),
+                    untracked: true,
+                });
+            }
         } else if line.starts_with("1 ") || line.starts_with("u ") {
-            // Format: `1 XY sub mH mI mW hH hI path` (path is everything after the 8th space).
             let mut spaces = 0usize;
             let mut path_start = None;
             let bytes = line.as_bytes();
@@ -176,15 +194,17 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
                 }
             }
             if let Some(start) = path_start {
-                let xy = &line[2..4];
-                let x = &xy[0..1];
-                let y = &xy[1..2];
-                files.push(ChangedFile {
-                    path: line[start..].to_string(),
-                    staged: (x != ".").then(|| x.to_string()),
-                    unstaged: (y != ".").then(|| y.to_string()),
-                    untracked: false,
-                });
+                if let Some(path) = strip_prefix(&line[start..]) {
+                    let xy = &line[2..4];
+                    let x = &xy[0..1];
+                    let y = &xy[1..2];
+                    files.push(ChangedFile {
+                        path,
+                        staged: (x != ".").then(|| x.to_string()),
+                        unstaged: (y != ".").then(|| y.to_string()),
+                        untracked: false,
+                    });
+                }
             }
         }
     }
@@ -198,7 +218,7 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
     })
 }
 
-/// Reads a blob through git's smudge/EOL filters so Windows CRLF matches the working tree.
+/// Reads a blob through git's smudge/EOL filters, stripping any UTF-8 BOM to match `document::open`.
 pub fn read_blob(cwd: &str, rev_spec: &str) -> Result<Option<String>, String> {
     let out = git_cmd(cwd, true)
         .args(["cat-file", "--filters", rev_spec])
@@ -207,19 +227,41 @@ pub fn read_blob(cwd: &str, rev_spec: &str) -> Result<Option<String>, String> {
     if !out.status.success() {
         return Ok(None);
     }
-    let text = String::from_utf8(out.stdout)
+    let body = out.stdout.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&out.stdout);
+    let text = String::from_utf8(body.to_vec())
         .map_err(|_| "binary or non-UTF-8 file in git object".to_string())?;
     Ok(Some(text.replace("\r\n", "\n")))
 }
 
-/// Replaces the staged index blob for `rel_path` with `content` (powers both hunk stage & unstage).
+/// Replaces the staged index blob for `rel_path`, preserving existing index CRLF and UTF-8 BOM.
 pub fn set_index(cwd: &str, rel_path: &str, content: &str) -> Result<(), String> {
+    // Check raw index blob bytes so hunk staging never rewrites line endings or strips a BOM.
+    let raw_spec = format!(":./{rel_path}");
+    let raw_index = git_cmd(cwd, true)
+        .args(["cat-file", "blob", &raw_spec])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+
+    let has_bom = raw_index.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let has_crlf = raw_index.windows(2).any(|w| w == b"\r\n");
+
+    let normalized_lf = content.replace("\r\n", "\n");
+    let encoded_body = if has_crlf {
+        normalized_lf.replace('\n', "\r\n")
+    } else {
+        normalized_lf
+    };
+    let mut payload = Vec::with_capacity(encoded_body.len() + 3);
+    if has_bom {
+        payload.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    payload.extend_from_slice(encoded_body.as_bytes());
+
     let path_arg = format!("--path={rel_path}");
-    let sha_bytes = run_git_stdin(
-        cwd,
-        &["hash-object", "-w", "--stdin", &path_arg],
-        content.as_bytes(),
-    )?;
+    let sha_bytes = run_git_stdin(cwd, &["hash-object", "-w", "--stdin", &path_arg], &payload)?;
     let sha = String::from_utf8_lossy(&sha_bytes).trim().to_string();
 
     let ls_out = run_git(cwd, &["ls-files", "-s", "--", rel_path], true).unwrap_or_default();
@@ -230,7 +272,16 @@ pub fn set_index(cwd: &str, rel_path: &str, content: &str) -> Result<(), String>
         .unwrap_or("100644")
         .to_string();
 
-    let cacheinfo = format!("{mode},{sha},{rel_path}");
+    let prefix = git_cmd(cwd, true)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let repo_path = format!("{prefix}{rel_path}");
+
+    let cacheinfo = format!("{mode},{sha},{repo_path}");
     run_git(cwd, &["update-index", "--add", "--cacheinfo", &cacheinfo], false)?;
     Ok(())
 }
@@ -499,5 +550,33 @@ mod tests {
         switch_branch(cwd, "feat/test", true).unwrap();
         let bs = branches(cwd).unwrap();
         assert!(bs.iter().any(|b| b.name == "feat/test" && b.current));
+    }
+
+    #[test]
+    fn set_index_preserves_crlf_and_bom_and_handles_monorepo_subfolders() {
+        let dir = init_repo();
+        let root = dir.path();
+        let root_str = root.to_str().unwrap();
+        run_git(root_str, &["config", "core.autocrlf", "false"], false).unwrap();
+
+        let pkg = root.join("pkg");
+        fs::create_dir(&pkg).unwrap();
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(b"one\r\ntwo\r\nthree\r\n");
+        fs::write(pkg.join("win.txt"), &raw).unwrap();
+        stage_file(root_str, "pkg/win.txt").unwrap();
+        commit(root_str, "add bom crlf file", false).unwrap();
+
+        let pkg_str = pkg.to_str().unwrap();
+        fs::write(pkg.join("win.txt"), [0xEF, 0xBB, 0xBF].iter().copied().chain(b"one\r\nTWO\r\nthree\r\n".iter().copied()).collect::<Vec<u8>>()).unwrap();
+
+        let st = status(pkg_str).unwrap();
+        assert_eq!(st.files.len(), 1);
+        assert_eq!(st.files[0].path, "win.txt");
+
+        set_index(pkg_str, "win.txt", "one\nTWO\nthree\n").unwrap();
+        let raw_idx = run_git(pkg_str, &["cat-file", "blob", ":./win.txt"], true).unwrap();
+        assert!(raw_idx.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(&raw_idx[3..], b"one\r\nTWO\r\nthree\r\n");
     }
 }

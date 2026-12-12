@@ -22,6 +22,8 @@ const emit = defineEmits<{
 }>();
 
 const expanded = ref<Set<string>>(new Set());
+const createMode = ref<"file" | "dir" | null>(null);
+const createPath = ref("");
 
 const dirtyFileSet = computed(() => new Set(props.changedFiles.map((f) => f.path)));
 
@@ -84,11 +86,18 @@ function toggleDir(path: string) {
   expanded.value = next;
 }
 
-function promptCreate(isDir: boolean) {
-  const rel = window.prompt(isDir ? "New folder path (relative):" : "New file path (relative):");
-  if (rel && rel.trim()) {
-    emit("createEntry", rel.trim().replace(/\\/g, "/"), isDir);
+function startCreate(mode: "file" | "dir") {
+  createMode.value = mode;
+  createPath.value = "";
+}
+
+function submitCreate() {
+  const rel = createPath.value.trim().replace(/\\/g, "/");
+  if (rel && createMode.value) {
+    emit("createEntry", rel, createMode.value === "dir");
   }
+  createMode.value = null;
+  createPath.value = "";
 }
 </script>
 
@@ -97,11 +106,23 @@ function promptCreate(isDir: boolean) {
     <div class="exp-bar">
       <span class="exp-title">Explorer</span>
       <div class="exp-actions">
-        <button class="exp-btn" title="New file" @click="promptCreate(false)">+F</button>
-        <button class="exp-btn" title="New folder" @click="promptCreate(true)">+D</button>
+        <button class="exp-btn" title="New file" @click="startCreate('file')">+F</button>
+        <button class="exp-btn" title="New folder" @click="startCreate('dir')">+D</button>
         <button class="exp-btn" title="Collapse all" @click="expanded = new Set()">−</button>
         <button class="exp-btn" title="Refresh" @click="emit('refresh')">↻</button>
       </div>
+    </div>
+
+    <div v-if="createMode" class="create-row">
+      <input
+        v-model="createPath"
+        class="create-input mono"
+        autofocus
+        :placeholder="createMode === 'dir' ? 'folder/path' : 'src/new-file.ts'"
+        @keydown.enter="submitCreate"
+        @keydown.escape="createMode = null"
+      />
+      <button class="exp-btn" @click="submitCreate">Add</button>
     </div>
 
     <div class="exp-list">
@@ -168,6 +189,25 @@ function promptCreate(isDir: boolean) {
 .exp-btn:hover {
   background: var(--bg-elevated);
   color: var(--ink-primary);
+}
+
+.create-row {
+  display: flex;
+  gap: 4px;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.create-input {
+  flex: 1 1 auto;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 11px;
+  outline: none;
 }
 
 .exp-list {

@@ -90,6 +90,7 @@ export interface ActiveEditorHandle {
   getText(): string;
   setRightText(text: string): void;
   setLeftText(text: string): void;
+  markClean(text: string): void;
   jumpToLine(line: number): void;
   getChunkCount(): number;
   buildNextIndexAfterStageFirstHunk(): string | null;
@@ -110,12 +111,13 @@ export function mountSingleEditor(opts: {
   parent: HTMLElement;
   path: string;
   text: string;
+  cleanText?: string;
   readonly: boolean;
   line?: number;
   onDirty: (dirty: boolean) => void;
 }): ActiveEditorHandle {
   const langCompartment = new Compartment();
-  const baseText = opts.text;
+  let baseText = opts.cleanText ?? opts.text;
 
   const view = new EditorView({
     parent: opts.parent,
@@ -151,6 +153,10 @@ export function mountSingleEditor(opts: {
       });
     },
     setLeftText: () => {},
+    markClean: (text: string) => {
+      baseText = text;
+      opts.onDirty(view.state.doc.toString() !== baseText);
+    },
     jumpToLine: (line: number) => {
       const clamped = Math.max(1, Math.min(line, view.state.doc.lines));
       const pos = view.state.doc.line(clamped).from;
@@ -176,13 +182,14 @@ export function mountMergeEditor(opts: {
   path: string;
   leftText: string;
   rightText: string;
+  cleanRightText?: string;
   rightReadonly: boolean;
   line?: number;
   onDirty: (dirty: boolean) => void;
 }): ActiveEditorHandle {
   const langA = new Compartment();
   const langB = new Compartment();
-  const initialRight = opts.rightText;
+  let initialRight = opts.cleanRightText ?? opts.rightText;
 
   const merge = new MergeView({
     parent: opts.parent,
@@ -238,6 +245,10 @@ export function mountMergeEditor(opts: {
       merge.a.dispatch({
         changes: { from: 0, to: merge.a.state.doc.length, insert: text },
       });
+    },
+    markClean: (text: string) => {
+      initialRight = text;
+      opts.onDirty(merge.b.state.doc.toString() !== initialRight);
     },
     jumpToLine: (line: number) => {
       const clamped = Math.max(1, Math.min(line, merge.b.state.doc.lines));

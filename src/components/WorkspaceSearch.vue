@@ -18,6 +18,7 @@ const hits = ref<SearchHit[]>([]);
 const loading = ref(false);
 const inputRef = ref<HTMLInputElement | null>(null);
 let debounceTimer: number | null = null;
+let searchSeq = 0;
 
 watch(
   () => props.open,
@@ -34,21 +35,25 @@ watch(query, (q) => {
   if (debounceTimer !== null) window.clearTimeout(debounceTimer);
   const trimmed = q.trim();
   if (!trimmed) {
+    searchSeq++;
     hits.value = [];
+    loading.value = false;
     return;
   }
+  const seq = ++searchSeq;
   debounceTimer = window.setTimeout(async () => {
     loading.value = true;
     try {
-      hits.value = await invoke<SearchHit[]>("tree_search", {
+      const next = await invoke<SearchHit[]>("tree_search", {
         cwd: props.cwd,
         query: trimmed,
         limit: 150,
       });
+      if (seq === searchSeq) hits.value = next;
     } catch {
-      hits.value = [];
+      if (seq === searchSeq) hits.value = [];
     } finally {
-      loading.value = false;
+      if (seq === searchSeq) loading.value = false;
     }
   }, 120);
 });

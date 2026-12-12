@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { ask } from "@tauri-apps/plugin-dialog";
 import type { ChangedFile } from "../lib/types";
 
 const props = defineProps<{
@@ -14,7 +15,7 @@ const emit = defineEmits<{
   stage: [path: string];
   unstage: [path: string];
   discard: [file: ChangedFile];
-  commit: [message: string];
+  commit: [message: string, onSuccess: () => void];
   refresh: [];
 }>();
 
@@ -26,8 +27,17 @@ const unstagedFiles = computed(() => props.files.filter((f) => f.unstaged !== nu
 function submitCommit() {
   const msg = message.value.trim();
   if (!msg || props.busy) return;
-  emit("commit", msg);
-  message.value = "";
+  emit("commit", msg, () => {
+    message.value = "";
+  });
+}
+
+async function confirmDiscard(f: ChangedFile) {
+  const label = f.untracked
+    ? `Permanently delete untracked file "${f.path}"? This cannot be undone.`
+    : `Discard all unstaged changes in "${f.path}"?`;
+  const ok = await ask(label, { title: "Discard changes", kind: "warning" });
+  if (ok) emit("discard", f);
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -113,7 +123,7 @@ function dirName(p: string) {
             <span v-if="dirName(f.path)" class="fdir">{{ dirName(f.path) }}</span>
           </span>
           <span class="row-actions">
-            <button class="mini-btn" title="Discard changes" @click.stop="emit('discard', f)">↩</button>
+            <button class="mini-btn" title="Discard changes" @click.stop="confirmDiscard(f)">↩</button>
             <button class="mini-btn" title="Stage file" @click.stop="emit('stage', f.path)">+</button>
             <span class="badge mono" :data-kind="f.untracked ? 'u' : f.unstaged">
               {{ f.untracked ? "U" : f.unstaged }}
