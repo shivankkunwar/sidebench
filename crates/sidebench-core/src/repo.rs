@@ -24,6 +24,8 @@ pub struct RepoStatus {
     pub head_oid: String,
     pub ahead: u32,
     pub behind: u32,
+    /// `origin/main` style upstream, or None when the branch was never published.
+    pub upstream: Option<String>,
     pub files: Vec<ChangedFile>,
 }
 
@@ -64,6 +66,21 @@ pub enum SyncOp {
     Fetch,
     Pull,
     Push,
+    /// First push of a branch with no upstream (VS Code "Publish Branch").
+    Publish,
+    /// Pull then push (VS Code "Sync Changes").
+    Sync,
+}
+
+/// Graph context-menu actions on one commit.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitAction {
+    Message,
+    CreateBranch,
+    CreateTag,
+    CheckoutDetached,
+    CherryPick,
 }
 
 pub fn git_cmd(cwd: &str, read_only: bool) -> Command {
@@ -157,6 +174,7 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
             head_oid: String::new(),
             ahead: 0,
             behind: 0,
+            upstream: None,
             files: Vec::new(),
         });
     }
@@ -182,6 +200,7 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
     let mut head_oid = String::new();
     let mut ahead = 0u32;
     let mut behind = 0u32;
+    let mut upstream = None;
     let mut files = Vec::new();
 
     // shortcut: renames show as delete+add (--no-renames drops the extra NUL record)
@@ -194,6 +213,8 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
             head_oid = rest.trim().to_string();
         } else if let Some(rest) = line.strip_prefix("# branch.head ") {
             branch = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+            upstream = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
             let mut parts = rest.split_whitespace();
             if let Some(a) = parts.next().and_then(|s| s.strip_prefix('+')) {
@@ -247,6 +268,7 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
         head_oid,
         ahead,
         behind,
+        upstream,
         files,
     })
 }
@@ -583,14 +605,57 @@ pub fn switch_branch(cwd: &str, name: &str, create: bool) -> Result<(), String> 
 }
 
 pub fn sync(cwd: &str, op: SyncOp) -> Result<String, String> {
-    let args: &[&str] = match op {
-        SyncOp::Fetch => &["fetch", "--prune"],
-        SyncOp::Pull => &["pull", "--ff-only"],
-        SyncOp::Push => &["push"],
+    let out = match op {
+        SyncOp::Fetch => run_git(cwd, &["fetch", "--prune"], false)?,
+        SyncOp::Pull => run_git(cwd, &["pull", "--ff-only"], false)?,
+        SyncOp::Push => run_git(cwd, &["push"], false)?,
+        SyncOp::Publish => {
+            let remotes = String::from_utf8_lossy(&run_git(cwd, &["remote"], true)?).to_string();
+            let remote = remotes
+                .lines()
+                .find(|r| r.trim() == "origin")
+                .or_else(|| remotes.lines().next())
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .ok_or("no git remote to publish to; add one with `git remote add origin <url>`")?
+                .to_string();
+            run_git(cwd, &["push", "-u", &remote, "HEAD"], false)?
+        }
+        SyncOp::Sync => {
+            run_git(cwd, &["pull", "--ff-only"], false)?;
+            run_git(cwd, &["push"], false)?
+        }
     };
-    let out = run_git(cwd, args, false)?;
     let text = String::from_utf8_lossy(&out).trim().to_string();
     Ok(if text.is_empty() { "done".into() } else { text })
+}
+
+fn valid_hash(hash: &str) -> bool {
+    (4..=64).contains(&hash.len()) && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Runs a Graph context-menu action on `hash`. `name` is the new branch/tag name.
+pub fn commit_action(cwd: &str, hash: &str, action: CommitAction, name: Option<&str>) -> Result<String, String> {
+    if !valid_hash(hash) {
+        return Err(format!("not a commit id: {hash}"));
+    }
+    let ref_name = || -> Result<String, String> {
+        let n = name.map(str::trim).unwrap_or("");
+        if n.is_empty() || n.starts_with('-') {
+            return Err("enter a valid name".into());
+        }
+        run_git(cwd, &["check-ref-format", "--allow-onelevel", n], true)
+            .map_err(|_| format!("'{n}' is not a valid name"))?;
+        Ok(n.to_string())
+    };
+    let out = match action {
+        CommitAction::Message => run_git(cwd, &["log", "-1", "--format=%B", hash], true)?,
+        CommitAction::CreateBranch => run_git(cwd, &["switch", "-c", &ref_name()?, hash], false)?,
+        CommitAction::CreateTag => run_git(cwd, &["tag", &ref_name()?, hash], false)?,
+        CommitAction::CheckoutDetached => run_git(cwd, &["switch", "--detach", hash], false)?,
+        CommitAction::CherryPick => run_git(cwd, &["cherry-pick", hash], false)?,
+    };
+    Ok(String::from_utf8_lossy(&out).trim_end().to_string())
 }
 
 pub fn dirty_ancestors(paths: &[String]) -> HashMap<String, usize> {

@@ -2,11 +2,14 @@
 import { computed, ref } from "vue";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { fileAccent } from "../lib/fileIcons";
-import type { ChangedFile } from "../lib/types";
+import type { ChangedFile, SyncOp } from "../lib/types";
 
 const props = defineProps<{
   files: ChangedFile[];
   branch: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
   activePath: string | null;
   activeMode: "file" | "diff" | "staged" | "commit" | null;
   busy: boolean;
@@ -22,6 +25,7 @@ const emit = defineEmits<{
   unstageAll: [files: ChangedFile[]];
   discardAll: [files: ChangedFile[]];
   commit: [message: string, onSuccess: () => void];
+  sync: [op: SyncOp];
   refresh: [];
 }>();
 
@@ -34,6 +38,19 @@ const unstagedFiles = computed(() => props.files.filter((f) => f.unstaged !== nu
 const placeholder = computed(() =>
   props.branch ? `Message (Ctrl+Enter to commit on "${props.branch}")` : "Message (Ctrl+Enter to commit)"
 );
+
+/** VS Code's SCM action button: Commit, else Publish Branch, else Sync Changes. */
+const action = computed<"commit" | "publish" | "sync">(() => {
+  if (props.files.length) return "commit";
+  if (props.branch && !props.upstream) return "publish";
+  if (props.ahead || props.behind) return "sync";
+  return "commit";
+});
+
+function runAction() {
+  if (action.value === "commit") void submitCommit();
+  else emit("sync", action.value);
+}
 
 async function submitCommit() {
   const msg = message.value.trim();
@@ -127,9 +144,25 @@ function letter(f: ChangedFile, staged: boolean): string {
           :placeholder="placeholder"
           @keydown="onKeydown"
         />
-        <button class="commit-btn" :disabled="busy || !files.length" @click="submitCommit">
-          <i class="codicon codicon-check" />
-          <span>Commit</span>
+        <button
+          class="commit-btn"
+          :disabled="busy || (action === 'commit' && !files.length)"
+          :title="action === 'publish' ? `Publish ${branch} to a remote` : action === 'sync' ? 'Pull then push' : 'Commit (Ctrl+Enter)'"
+          @click="runAction"
+        >
+          <template v-if="action === 'publish'">
+            <i class="codicon codicon-cloud-upload" />
+            <span>Publish Branch</span>
+          </template>
+          <template v-else-if="action === 'sync'">
+            <i class="codicon codicon-sync" />
+            <span>Sync Changes</span>
+            <span class="sync-counts">{{ behind ? `${behind}↓ ` : "" }}{{ ahead ? `${ahead}↑` : "" }}</span>
+          </template>
+          <template v-else>
+            <i class="codicon codicon-check" />
+            <span>Commit</span>
+          </template>
         </button>
       </div>
 
@@ -326,6 +359,10 @@ function letter(f: ChangedFile, staged: boolean): string {
   font-size: 13px;
   cursor: pointer;
   transition: background-color 120ms ease, transform 120ms ease;
+}
+
+.sync-counts {
+  font-variant-numeric: tabular-nums;
 }
 
 .commit-btn .codicon {

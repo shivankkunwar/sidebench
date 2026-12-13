@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sidebench_core::document::{self, DocumentSnapshot, Eol, SaveOutcome};
 use sidebench_core::layout::{self, LayoutOp};
-use sidebench_core::repo::{self, BranchInfo, CommitFile, CommitRow, RepoStatus, SyncOp};
+use sidebench_core::repo::{self, BranchInfo, CommitAction, CommitFile, CommitRow, RepoStatus, SyncOp};
 use sidebench_core::session::{self, SessionManager};
 use sidebench_core::tree::{self, SearchHit};
 use sidebench_core::types::LayoutState;
@@ -224,6 +224,20 @@ async fn git_switch_branch(cwd: String, name: String, create: bool) -> Result<()
 }
 
 #[tauri::command]
+async fn git_commit_action(
+    cwd: String,
+    hash: String,
+    action: CommitAction,
+    name: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        repo::commit_action(&cwd, &hash, action, name.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn git_sync(cwd: String, op: SyncOp) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || repo::sync(&cwd, op))
         .await
@@ -390,6 +404,7 @@ pub fn run() {
             git_branches,
             git_switch_branch,
             git_sync,
+            git_commit_action,
             doc_open,
             doc_save,
             doc_create,

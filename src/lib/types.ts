@@ -5,7 +5,8 @@ export type Room = "run" | "review";
 export type SplitAxis = "row" | "column";
 export type AgentState = "idle" | "working" | "waiting";
 export type Eol = "lf" | "crlf";
-export type SyncOp = "fetch" | "pull" | "push";
+export type SyncOp = "fetch" | "pull" | "push" | "publish" | "sync";
+export type CommitAction = "message" | "createBranch" | "createTag" | "checkoutDetached" | "cherryPick";
 
 export type SplitNode =
   | { type: "pane"; id: PaneId }
@@ -61,6 +62,7 @@ export interface RepoStatus {
   headOid: string;
   ahead: number;
   behind: number;
+  upstream: string | null;
   files: ChangedFile[];
 }
 

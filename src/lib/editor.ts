@@ -1,5 +1,6 @@
 import { basicSetup, EditorView } from "codemirror";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { gutter, GutterMarker } from "@codemirror/view";
 import {
   MergeView,
   getChunks,
@@ -16,7 +17,7 @@ import { attachMinimap } from "./minimap";
 const oledTheme = EditorView.theme(
   {
     "&": {
-      backgroundColor: "#111111",
+      backgroundColor: "transparent",
       color: "#D4D4D4",
       height: "100%",
       fontSize: "12.5px",
@@ -35,9 +36,8 @@ const oledTheme = EditorView.theme(
       borderLeftColor: "#AEAFAD",
     },
     ".cm-gutters": {
-      backgroundColor: "#141414",
+      backgroundColor: "transparent",
       color: "#6E7681",
-      borderRight: "1px solid rgba(255, 255, 255, 0.07)",
       fontVariantNumeric: "tabular-nums",
     },
     ".cm-activeLine": {
@@ -150,6 +150,53 @@ const oledHighlight = HighlightStyle.define(SYNTAX_SPECS);
 /** Same palette for the minimap: the "class" it yields is the color itself. */
 const minimapColors = tagHighlighter(SYNTAX_SPECS.map((spec) => ({ tag: spec.tag, class: spec.color })));
 
+/** VS Code "renderIndicators": + / − beside the line numbers of changed lines. */
+class SignMarker extends GutterMarker {
+  constructor(readonly sign: "+" | "−") {
+    super();
+  }
+  eq(other: SignMarker) {
+    return other.sign === this.sign;
+  }
+  toDOM() {
+    const el = document.createElement("span");
+    el.textContent = this.sign;
+    el.className = this.sign === "+" ? "cm-sign-add" : "cm-sign-del";
+    return el;
+  }
+}
+const PLUS = new SignMarker("+");
+const MINUS = new SignMarker("−");
+
+const diffSigns = gutter({
+  class: "cm-diffSigns",
+  lineMarker(view, line) {
+    const found = getChunks(view.state);
+    if (!found) return null;
+    const isA = found.side === "a";
+    for (const c of found.chunks) {
+      const from = isA ? c.fromA : c.fromB;
+      const to = isA ? c.toA : c.toB;
+      if (from > line.to) break;
+      if (to > from && line.from >= from && line.from < to) return isA ? MINUS : PLUS;
+    }
+    return null;
+  },
+  lineMarkerChange: (u) => u.docChanged || u.viewportChanged || u.transactions.some((t) => t.effects.length > 0),
+  initialSpacer: () => PLUS,
+});
+
+const diffSignTheme = EditorView.theme({
+  ".cm-diffSigns .cm-gutterElement": { width: "12px", textAlign: "center", padding: "0" },
+  ".cm-sign-add": { color: "#2EA043" },
+  ".cm-sign-del": { color: "#F85149" },
+});
+
+/** VS Code wraps prose files by default ("[markdown]": { "editor.wordWrap": "on" }). */
+function wrapFor(path: string): Extension {
+  return /\.(md|markdown|mdx|txt|rst)$/i.test(path) ? EditorView.lineWrapping : [];
+}
+
 export interface ActiveEditorHandle {
   getText(): string;
   setRightText(text: string): void;
@@ -194,6 +241,7 @@ export function mountSingleEditor(opts: {
         basicSetup,
         oledTheme,
         syntaxHighlighting(oledHighlight),
+        wrapFor(opts.path),
         langCompartment.of([]),
         EditorState.readOnly.of(opts.readonly),
         EditorView.editable.of(!opts.readonly),
@@ -280,6 +328,9 @@ export function mountMergeEditor(opts: {
     basicSetup,
     oledTheme,
     syntaxHighlighting(oledHighlight),
+    wrapFor(opts.path),
+    diffSigns,
+    diffSignTheme,
     langB.of([]),
     EditorState.readOnly.of(opts.rightReadonly),
     EditorView.editable.of(!opts.rightReadonly),
@@ -303,6 +354,9 @@ export function mountMergeEditor(opts: {
           basicSetup,
           oledTheme,
           syntaxHighlighting(oledHighlight),
+          wrapFor(opts.path),
+          diffSigns,
+          diffSignTheme,
           langA.of([]),
           EditorState.readOnly.of(true),
           EditorView.editable.of(false),
@@ -351,6 +405,7 @@ export function mountMergeEditor(opts: {
         scroller: merge ? merge.dom : right.scrollDOM,
         chunks,
         colors: minimapColors,
+        overview: true,
       })
     : null;
   const originalText = () =>

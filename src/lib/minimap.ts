@@ -12,6 +12,11 @@ export interface MinimapSource {
   chunks: () => readonly Chunk[];
   /** Maps syntax tags to CSS colors (the `class` it returns is a color). */
   colors: Highlighter;
+  /**
+   * VS Code diff overview ruler instead of a text minimap: the whole file fits the
+   * height, removed lines red on the left half, added lines green on the right.
+   */
+  overview?: boolean;
 }
 
 const LINE_H = 2;
@@ -62,6 +67,10 @@ export function attachMinimap(host: HTMLElement, src: MinimapSource): () => void
     const { state } = src.view;
     const doc = state.doc;
     const sc = src.scroller;
+    if (src.overview) {
+      drawOverview(w, h);
+      return;
+    }
     const contentH = doc.lines * LINE_H;
     const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
     const ratio = maxScroll > 0 ? sc.scrollTop / maxScroll : 0;
@@ -159,6 +168,36 @@ export function attachMinimap(host: HTMLElement, src: MinimapSource): () => void
       ctx.fillStyle = drag ? SLIDER_ACTIVE : hover ? SLIDER_HOVER : SLIDER;
       ctx.fillRect(0, geom.sliderTop, w, sliderH);
     }
+  }
+
+  /** Diff overview ruler. Positions come from rendered line heights, so spacers and wraps line up. */
+  function drawOverview(w: number, h: number) {
+    const view = src.view;
+    const doc = view.state.doc;
+    const sc = src.scroller;
+    const scale = h / Math.max(1, view.contentHeight);
+    const yAt = (pos: number) => view.lineBlockAt(Math.min(pos, doc.length)).top * scale;
+    const half = Math.floor(w / 2);
+    for (const c of src.chunks()) {
+      const y = yAt(c.fromB);
+      const endPos = Math.max(c.fromB, c.toB - 1);
+      const block = view.lineBlockAt(Math.min(endPos, doc.length));
+      const hh = Math.max(2, (block.bottom * scale) - y);
+      if (c.fromA !== c.toA) {
+        ctx.fillStyle = "rgba(248, 81, 73, 0.85)";
+        ctx.fillRect(0, y, half, c.fromB === c.toB ? 2 : hh);
+      }
+      if (c.fromB !== c.toB) {
+        ctx.fillStyle = "rgba(46, 160, 67, 0.9)";
+        ctx.fillRect(half, y, w - half, hh);
+      }
+    }
+    const scrollH = Math.max(1, sc.scrollHeight);
+    const sliderTop = (sc.scrollTop / scrollH) * h;
+    const sliderH = Math.max(10, (sc.clientHeight / scrollH) * h);
+    geom = { offset: 0, contentH: h, sliderTop, sliderH, h };
+    ctx.fillStyle = drag ? SLIDER_ACTIVE : hover ? SLIDER_HOVER : SLIDER;
+    ctx.fillRect(0, sliderTop, w, sliderH);
   }
 
   const onPointerDown = (e: PointerEvent) => {

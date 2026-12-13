@@ -1,7 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { BranchInfo, CommitFile, CommitRow, SyncOp } from "../lib/types";
+import { ask } from "@tauri-apps/plugin-dialog";
+import ContextMenu, { type MenuEntry } from "./ContextMenu.vue";
+import QuickInput from "./QuickInput.vue";
+import { fileAccent } from "../lib/fileIcons";
+import type { BranchInfo, CommitAction, CommitFile, CommitRow, SyncOp } from "../lib/types";
 
 const props = defineProps<{
   cwd: string;
@@ -18,10 +22,15 @@ const emit = defineEmits<{
   sync: [op: SyncOp];
   switchBranch: [name: string, create: boolean];
   openCommitDiff: [commit: CommitRow, path: string];
+  openFile: [path: string];
+  commitAction: [commit: CommitRow, action: CommitAction, name: string | null];
+  refresh: [];
   toast: [msg: string];
 }>();
 
-const ROW_HEIGHT = 24;
+// VS Code list metrics: 22px rows, lane dots centered on the row.
+const ROW_H = 22;
+const MID = ROW_H / 2;
 const LANE_STEP = 12;
 const LANE_PAD = 10;
 const LANE_COLORS = ["#3794FF", "#73C991", "#E2C08D", "#C586C0", "#F14C4C"];
@@ -32,15 +41,20 @@ const filterQuery = ref("");
 const branchMenuOpen = ref(false);
 const newBranchName = ref("");
 
-const selectedHash = ref<string | null>(null);
-const commitFilesCache = new Map<string, CommitFile[]>();
-const selectedFiles = ref<CommitFile[]>([]);
-const loadingFiles = ref(false);
+// Several commits can be expanded at once, like VS Code's tree.
+const expanded = ref(new Set<string>());
+const filesByHash = shallowRef(new Map<string, CommitFile[]>());
+const selectedKey = ref<string | null>(null);
 
 const scrollTop = ref(0);
 const viewHeight = ref(240);
 const listRef = ref<HTMLElement | null>(null);
 let resizeObserver: ResizeObserver | null = null;
+
+type Item =
+  | { kind: "commit"; key: string; c: CommitRow; open: boolean }
+  | { kind: "file"; key: string; c: CommitRow; f: CommitFile; last: boolean }
+  | { kind: "note"; key: string; c: CommitRow; text: string };
 
 const filteredCommits = computed(() => {
   const q = filterQuery.value.trim().toLowerCase();
@@ -54,23 +68,37 @@ const filteredCommits = computed(() => {
   );
 });
 
-const selectedCommit = computed(
-  () => props.commits.find((c) => c.hash === selectedHash.value) ?? null
-);
+const items = computed<Item[]>(() => {
+  const out: Item[] = [];
+  for (const c of filteredCommits.value) {
+    const open = expanded.value.has(c.hash);
+    out.push({ kind: "commit", key: c.hash, c, open });
+    if (!open) continue;
+    const files = filesByHash.value.get(c.hash);
+    if (!files) {
+      out.push({ kind: "note", key: `${c.hash}:loading`, c, text: "Loading…" });
+    } else if (!files.length) {
+      out.push({ kind: "note", key: `${c.hash}:empty`, c, text: "No file changes" });
+    } else {
+      files.forEach((f, i) =>
+        out.push({ kind: "file", key: `${c.hash}:${f.path}`, c, f, last: i === files.length - 1 })
+      );
+    }
+  }
+  return out;
+});
 
 const maxLane = computed(() => {
   let max = 0;
   for (const c of filteredCommits.value) {
-    if (c.lane > max) max = c.lane;
-    for (const l of c.incomingLanes) if (l > max) max = l;
-    for (const l of c.passLanes) if (l > max) max = l;
-    for (const l of c.parentLanes) if (l > max) max = l;
+    max = Math.max(max, c.lane, ...c.incomingLanes, ...c.passLanes, ...c.parentLanes);
   }
   return max;
 });
 
-const svgWidth = computed(() => Math.max(36, LANE_PAD * 2 + maxLane.value * LANE_STEP + 6));
+const svgWidth = computed(() => Math.max(28, LANE_PAD * 2 + maxLane.value * LANE_STEP));
 const headLane = computed(() => props.commits.find((c) => c.isHead)?.lane ?? 0);
+const showWorking = computed(() => props.dirtyCount > 0 && !filterQuery.value.trim());
 
 onMounted(() => {
   if (!listRef.value) return;
@@ -81,30 +109,22 @@ onMounted(() => {
   resizeObserver.observe(listRef.value);
 });
 
-onUnmounted(() => {
-  resizeObserver?.disconnect();
-});
+onUnmounted(() => resizeObserver?.disconnect());
 
 watch(
   () => props.cwd,
   () => {
-    selectedHash.value = null;
-    selectedFiles.value = [];
-    commitFilesCache.clear();
+    expanded.value = new Set();
+    filesByHash.value = new Map();
+    selectedKey.value = null;
   }
 );
 
 const visibleWindow = computed(() => {
-  const list = filteredCommits.value;
-  const start = Math.max(0, Math.floor(scrollTop.value / ROW_HEIGHT) - 4);
-  const count = Math.ceil(viewHeight.value / ROW_HEIGHT) + 8;
-  const end = Math.min(list.length, start + count);
-  return {
-    start,
-    rows: list.slice(start, end),
-    topPad: start * ROW_HEIGHT,
-    totalHeight: list.length * ROW_HEIGHT,
-  };
+  const list = items.value;
+  const start = Math.max(0, Math.floor(scrollTop.value / ROW_H) - 4);
+  const end = Math.min(list.length, start + Math.ceil(viewHeight.value / ROW_H) + 8);
+  return { rows: list.slice(start, end), topPad: start * ROW_H, totalHeight: list.length * ROW_H };
 });
 
 function onScroll() {
@@ -113,41 +133,99 @@ function onScroll() {
   viewHeight.value = listRef.value.clientHeight || 240;
 }
 
-function laneX(lane: number) {
-  return LANE_PAD + lane * LANE_STEP;
+const laneX = (lane: number) => LANE_PAD + lane * LANE_STEP;
+const laneColor = (lane: number) => LANE_COLORS[lane % LANE_COLORS.length];
+
+/** Curve from the row top into the dot. */
+function topCurve(from: number, to: number): string {
+  const x1 = laneX(from);
+  const x2 = laneX(to);
+  return from === to ? `M ${x1} 0 L ${x2} ${MID}` : `M ${x1} 0 C ${x1} ${MID * 0.6}, ${x2} ${MID * 0.4}, ${x2} ${MID}`;
 }
 
-function laneColor(lane: number) {
-  return LANE_COLORS[lane % LANE_COLORS.length];
+/** Curve from the dot down to the row bottom. */
+function bottomCurve(from: number, to: number): string {
+  const x1 = laneX(from);
+  const x2 = laneX(to);
+  return from === to
+    ? `M ${x1} ${MID} L ${x2} ${ROW_H}`
+    : `M ${x1} ${MID} C ${x1} ${MID * 1.6}, ${x2} ${MID * 1.4}, ${x2} ${ROW_H}`;
 }
 
-// Smooth cubic Bézier connector from top (y=0) into commit dot (y=12) or dot (y=12) down to bottom (y=24).
-function topCurve(fromLane: number, toLane: number): string {
-  const x1 = laneX(fromLane);
-  const x2 = laneX(toLane);
-  if (fromLane === toLane) return `M ${x1} 0 L ${x2} 12`;
-  return `M ${x1} 0 C ${x1} 7, ${x2} 5, ${x2} 12`;
+/** Full-height curve used on the last expanded file row, where the branch finally bends. */
+function throughCurve(from: number, to: number): string {
+  const x1 = laneX(from);
+  const x2 = laneX(to);
+  return from === to ? `M ${x1} 0 L ${x2} ${ROW_H}` : `M ${x1} 0 C ${x1} ${MID}, ${x2} ${MID}, ${x2} ${ROW_H}`;
 }
 
-function bottomCurve(fromLane: number, toLane: number): string {
-  const x1 = laneX(fromLane);
-  const x2 = laneX(toLane);
-  if (fromLane === toLane) return `M ${x1} 12 L ${x2} 24`;
-  return `M ${x1} 12 C ${x1} 19, ${x2} 17, ${x2} 24`;
+function refKind(name: string): "head" | "remote" | "tag" | "local" {
+  if (name === props.currentBranch || name === "HEAD") return "head";
+  if (name.startsWith("tag:")) return "tag";
+  // Local branches may contain "/" (feat/ui); only names not in the local list are remote.
+  if (props.branches.some((b) => b.name === name)) return "local";
+  return name.includes("/") ? "remote" : "local";
 }
 
-function refKind(refName: string): "current" | "remote" | "tag" | "local" {
-  if (refName === props.currentBranch || refName === "HEAD") return "current";
-  if (refName.startsWith("tag:")) return "tag";
-  if (refName.includes("/")) return "remote";
-  return "local";
+const refIcon: Record<string, string> = {
+  head: "codicon-target",
+  remote: "codicon-cloud",
+  tag: "codicon-tag",
+  local: "codicon-git-branch",
+};
+
+const cleanRef = (name: string) => name.replace(/^tag:\s*/, "");
+
+const baseName = (p: string) => p.slice(p.lastIndexOf("/") + 1);
+const dirName = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+
+function tooltip(c: CommitRow): string {
+  const refs = c.refs.length ? `\n${c.refs.map(cleanRef).join(", ")}` : "";
+  return `${c.author}, ${c.relativeTime}\n\n${c.subject}\n\n${c.shortHash}${refs}`;
 }
 
-function cleanRefLabel(refName: string): string {
-  return refName.replace(/^tag:\s*/, "");
+async function toggleCommit(c: CommitRow) {
+  selectedKey.value = c.hash;
+  const next = new Set(expanded.value);
+  if (next.has(c.hash)) {
+    next.delete(c.hash);
+    expanded.value = next;
+    return;
+  }
+  next.add(c.hash);
+  expanded.value = next;
+  await ensureFiles(c);
 }
 
-function createBranch() {
+async function ensureFiles(c: CommitRow): Promise<CommitFile[]> {
+  const cached = filesByHash.value.get(c.hash);
+  if (cached) return cached;
+  let files: CommitFile[] = [];
+  try {
+    files = await invoke<CommitFile[]>("git_commit_files", { cwd: props.cwd, hash: c.hash });
+  } catch {
+    files = [];
+  }
+  const map = new Map(filesByHash.value);
+  map.set(c.hash, files);
+  filesByHash.value = map;
+  return files;
+}
+
+function openFileDiff(c: CommitRow, f: CommitFile) {
+  selectedKey.value = `${c.hash}:${f.path}`;
+  emit("openCommitDiff", c, f.path);
+}
+
+function scrollToHead() {
+  const idx = items.value.findIndex((it) => it.kind === "commit" && it.c.isHead);
+  if (idx >= 0 && listRef.value) {
+    listRef.value.scrollTop = Math.max(0, idx * ROW_H - listRef.value.clientHeight / 3);
+    selectedKey.value = items.value[idx].key;
+  }
+}
+
+function createBranchFromPicker() {
   const name = newBranchName.value.trim();
   if (!name) return;
   emit("switchBranch", name, true);
@@ -155,51 +233,106 @@ function createBranch() {
   branchMenuOpen.value = false;
 }
 
-async function selectCommit(c: CommitRow) {
-  if (selectedHash.value === c.hash) {
-    selectedHash.value = null;
-    selectedFiles.value = [];
-    return;
-  }
-  selectedHash.value = c.hash;
-  const cached = commitFilesCache.get(c.hash);
-  if (cached) {
-    selectedFiles.value = cached;
-    return;
-  }
-  loadingFiles.value = true;
-  selectedFiles.value = [];
+async function copy(text: string, label: string) {
   try {
-    const files = await invoke<CommitFile[]>("git_commit_files", {
+    await navigator.clipboard.writeText(text);
+    emit("toast", `Copied ${label}`);
+  } catch {
+    emit("toast", "Clipboard unavailable");
+  }
+}
+
+// --- Context menus (VS Code Graph) ---
+
+const menu = ref<{ x: number; y: number; items: MenuEntry[]; run: (id: string) => void } | null>(null);
+const prompt = ref<{ placeholder: string; text: string; run: (v: string) => void } | null>(null);
+
+function openCommitMenu(e: MouseEvent, c: CommitRow) {
+  selectedKey.value = c.hash;
+  menu.value = {
+    x: e.clientX,
+    y: e.clientY,
+    items: [
+      { id: "open", label: "Open Changes" },
+      "-",
+      { id: "checkout", label: "Checkout (Detached)" },
+      { id: "branch", label: "Create Branch..." },
+      { id: "tag", label: "Create Tag..." },
+      { id: "cherry", label: "Cherry Pick", disabled: c.isHead },
+      "-",
+      { id: "copyId", label: "Copy Commit ID" },
+      { id: "copyMsg", label: "Copy Commit Message" },
+    ],
+    run: (id) => void runCommitMenu(id, c),
+  };
+}
+
+async function runCommitMenu(id: string, c: CommitRow) {
+  if (id === "open") {
+    if (!expanded.value.has(c.hash)) await toggleCommit(c);
+    const files = await ensureFiles(c);
+    if (files[0]) openFileDiff(c, files[0]);
+  } else if (id === "copyId") {
+    await copy(c.hash, c.shortHash);
+  } else if (id === "copyMsg") {
+    const body = await invoke<string>("git_commit_action", {
       cwd: props.cwd,
       hash: c.hash,
+      action: "message",
+      name: null,
+    }).catch(() => c.subject);
+    await copy(body || c.subject, "commit message");
+  } else if (id === "branch") {
+    prompt.value = {
+      placeholder: "Branch name",
+      text: `Please provide a new branch name (from ${c.shortHash})`,
+      run: (name) => emit("commitAction", c, "createBranch", name),
+    };
+  } else if (id === "tag") {
+    prompt.value = {
+      placeholder: "Tag name",
+      text: `Please provide a tag name (at ${c.shortHash})`,
+      run: (name) => emit("commitAction", c, "createTag", name),
+    };
+  } else if (id === "checkout") {
+    const ok = await ask(
+      `Checkout ${c.shortHash} in detached HEAD state?\n\nCommits made here won't belong to any branch.`,
+      { title: "Source Control", kind: "warning", okLabel: "Checkout", cancelLabel: "Cancel" }
+    );
+    if (ok) emit("commitAction", c, "checkoutDetached", null);
+  } else if (id === "cherry") {
+    const ok = await ask(`Cherry-pick ${c.shortHash} "${c.subject}" onto ${props.currentBranch || "HEAD"}?`, {
+      title: "Source Control",
+      kind: "info",
+      okLabel: "Cherry Pick",
+      cancelLabel: "Cancel",
     });
-    commitFilesCache.set(c.hash, files);
-    if (selectedHash.value === c.hash) selectedFiles.value = files;
-  } catch {
-    if (selectedHash.value === c.hash) selectedFiles.value = [];
-  } finally {
-    if (selectedHash.value === c.hash) loadingFiles.value = false;
+    if (ok) emit("commitAction", c, "cherryPick", null);
   }
 }
 
-async function copyHash(hash: string, shortHash: string) {
-  try {
-    await navigator.clipboard.writeText(hash);
-    emit("toast", `Copied ${shortHash}`);
-  } catch {
-    emit("toast", shortHash);
-  }
-}
-
-function baseName(p: string) {
-  const idx = p.lastIndexOf("/");
-  return idx === -1 ? p : p.slice(idx + 1);
-}
-
-function dirName(p: string) {
-  const idx = p.lastIndexOf("/");
-  return idx === -1 ? "" : p.slice(0, idx);
+function openFileMenu(e: MouseEvent, c: CommitRow, f: CommitFile) {
+  selectedKey.value = `${c.hash}:${f.path}`;
+  menu.value = {
+    x: e.clientX,
+    y: e.clientY,
+    items: [
+      { id: "open", label: "Open Changes" },
+      { id: "file", label: "Open File", disabled: f.status === "D" },
+      "-",
+      { id: "copyPath", label: "Copy Path" },
+      { id: "copyRel", label: "Copy Relative Path" },
+    ],
+    run: (id) => {
+      if (id === "open") openFileDiff(c, f);
+      else if (id === "file") emit("openFile", f.path);
+      else if (id === "copyRel") void copy(f.path, f.path);
+      else if (id === "copyPath") {
+        const sep = props.cwd.includes("\\") ? "\\" : "/";
+        void copy(`${props.cwd.replace(/[\\/]+$/, "")}${sep}${f.path.replaceAll("/", sep)}`, "path");
+      }
+    },
+  };
 }
 </script>
 
@@ -207,404 +340,354 @@ function dirName(p: string) {
   <section class="graph-wrap">
     <div class="graph-title-bar" @click="graphOpen = !graphOpen">
       <div class="title-left">
-        <svg class="chev" :data-open="graphOpen" width="11" height="11" viewBox="0 0 16 16" fill="none">
-          <path d="M6 4L10 8L6 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
+        <i class="codicon" :class="graphOpen ? 'codicon-chevron-down' : 'codicon-chevron-right'" />
         <span class="graph-title">Graph</span>
       </div>
 
       <div class="toolbar" @click.stop>
         <button
+          class="branch-btn"
+          :title="`Branch: ${currentBranch || 'none'} (click to switch or create)`"
+          @click="branchMenuOpen = !branchMenuOpen"
+        >
+          <i class="codicon codicon-git-branch" />
+          <span class="branch-label">{{ currentBranch || "—" }}</span>
+          <span v-if="behind" class="ab">{{ behind }}↓</span>
+          <span v-if="ahead" class="ab">{{ ahead }}↑</span>
+        </button>
+        <button class="ico-btn" title="Go to Current History Item" @click="scrollToHead">
+          <i class="codicon codicon-target" />
+        </button>
+        <button
           class="ico-btn"
           :data-active="filterOpen"
-          title="Filter commits"
-          aria-label="Filter commits"
+          title="Filter"
           @click="filterOpen = !filterOpen; if (!filterOpen) filterQuery = ''"
         >
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-            <circle cx="7" cy="7" r="4.2" stroke="currentColor" stroke-width="1.3" />
-            <path d="M10.4 10.4L13.5 13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-          </svg>
+          <i class="codicon codicon-search" />
         </button>
-
-        <button class="ico-btn" :disabled="busy" title="Fetch (git fetch --prune)" aria-label="Fetch" @click="emit('sync', 'fetch')">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-            <path d="M12.5 8A4.5 4.5 0 1 1 11.2 4.8M12.5 2.8V5.2H10.1" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+        <button class="ico-btn" :disabled="busy" title="Fetch" @click="emit('sync', 'fetch')">
+          <i class="codicon codicon-repo-fetch" />
         </button>
-
-        <button class="ico-btn" :disabled="busy" title="Pull (git pull --ff-only)" aria-label="Pull" @click="emit('sync', 'pull')">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-            <path d="M8 3V12M4.5 8.8L8 12.3L11.5 8.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+        <button class="ico-btn" :disabled="busy" title="Pull" @click="emit('sync', 'pull')">
+          <i class="codicon codicon-repo-pull" />
         </button>
-
-        <button class="ico-btn" :disabled="busy" title="Push (git push)" aria-label="Push" @click="emit('sync', 'push')">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-            <path d="M8 13V4M4.5 7.2L8 3.7L11.5 7.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+        <button class="ico-btn" :disabled="busy" title="Push" @click="emit('sync', 'push')">
+          <i class="codicon codicon-repo-push" />
+        </button>
+        <button class="ico-btn" title="Refresh" @click="emit('refresh')">
+          <i class="codicon codicon-refresh" />
         </button>
       </div>
     </div>
 
     <template v-if="graphOpen">
-      <div class="graph-head">
-        <button class="branch-btn mono" title="Switch or create branch" @click="branchMenuOpen = !branchMenuOpen">
-          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <circle cx="5" cy="4" r="1.6" stroke="currentColor" stroke-width="1.3" />
-            <circle cx="5" cy="12" r="1.6" stroke="currentColor" stroke-width="1.3" />
-            <circle cx="11.5" cy="6.5" r="1.6" stroke="currentColor" stroke-width="1.3" />
-            <path d="M5 5.6V10.4M5 9.2C5 7.8 11.5 9.2 11.5 8.1" stroke="currentColor" stroke-width="1.25" />
-          </svg>
-          <span class="branch-label">{{ currentBranch || "no repo" }}</span>
-          <span v-if="ahead || behind" class="ab">
-            <template v-if="ahead">↑{{ ahead }}</template>
-            <template v-if="behind">↓{{ behind }}</template>
-          </span>
-        </button>
-
-        <span v-if="commits.length" class="count-pill mono">{{ filteredCommits.length }}</span>
-      </div>
-
       <div v-if="filterOpen" class="filter-bar">
         <input
           v-model="filterQuery"
           class="filter-input"
           autofocus
-          placeholder="Filter by message, author, hash, ref..."
+          placeholder="Filter by message, author, hash, ref"
           @keydown.escape="filterOpen = false; filterQuery = ''"
         />
       </div>
 
-      <div v-if="branchMenuOpen" class="branch-pop pop-enter">
+      <div v-if="branchMenuOpen" class="branch-pop">
         <div class="new-branch-row">
           <input
             v-model="newBranchName"
-            class="branch-input mono"
-            placeholder="new-branch-name"
-            @keydown.enter="createBranch"
+            class="branch-input"
+            placeholder="Create new branch..."
+            @keydown.enter="createBranchFromPicker"
             @keydown.escape="branchMenuOpen = false"
           />
-          <button class="create-btn" @click="createBranch">Create</button>
         </div>
         <div class="branch-list">
           <button
             v-for="b in branches"
             :key="b.name"
-            class="branch-item mono"
+            class="branch-item"
             :data-current="b.current"
             @click="emit('switchBranch', b.name, false); branchMenuOpen = false"
           >
-            {{ b.current ? "● " : "  " }}{{ b.name }}
+            <i class="codicon" :class="b.current ? 'codicon-check' : 'codicon-git-branch'" />
+            {{ b.name }}
           </button>
         </div>
       </div>
 
       <div ref="listRef" class="graph-scroll" @scroll="onScroll">
-        <!-- Virtual Working Changes row (matches VS Code Source Control Graph) -->
-        <div v-if="dirtyCount > 0 && !filterQuery.trim()" class="commit-row working-row">
-          <svg
-            class="lane-svg"
-            :width="svgWidth"
-            :height="ROW_HEIGHT"
-            :style="{ flex: `0 0 ${svgWidth}px` }"
-            :viewBox="`0 0 ${svgWidth} ${ROW_HEIGHT}`"
-          >
-            <line
-              :x1="laneX(headLane)"
-              y1="15"
-              :x2="laneX(headLane)"
-              y2="24"
-              stroke="#E2C08D"
-              stroke-width="1.4"
-              stroke-dasharray="2 2"
-              stroke-opacity="0.7"
-            />
-            <circle
-              :cx="laneX(headLane)"
-              cy="12"
-              r="3.4"
-              fill="none"
-              stroke="#E2C08D"
-              stroke-width="1.5"
-            />
+        <!-- VS Code "Working Changes"-style row when the tree is dirty -->
+        <div v-if="showWorking" class="row working-row" :style="{ height: `${ROW_H}px` }">
+          <svg class="lane-svg" :width="svgWidth" :height="ROW_H" :viewBox="`0 0 ${svgWidth} ${ROW_H}`">
+            <line :x1="laneX(headLane)" :y1="MID + 4" :x2="laneX(headLane)" :y2="ROW_H" stroke="#E2C08D" stroke-width="1.4" stroke-dasharray="2 2" />
+            <circle :cx="laneX(headLane)" :cy="MID" r="3.5" fill="none" stroke="#E2C08D" stroke-width="1.5" />
           </svg>
           <span class="subj working-label">Working Changes</span>
-          <span class="working-cnt mono">{{ dirtyCount }}</span>
+          <span class="count">{{ dirtyCount }}</span>
         </div>
 
         <div :style="{ height: `${visibleWindow.totalHeight}px`, position: 'relative' }">
           <div :style="{ transform: `translateY(${visibleWindow.topPad}px)` }">
-            <div
-              v-for="c in visibleWindow.rows"
-              :key="c.hash"
-              class="commit-row"
-              :data-selected="c.hash === selectedHash"
-              :data-head="c.isHead"
-              :style="{ height: `${ROW_HEIGHT}px` }"
-              :title="`${c.shortHash} · ${c.author} · ${c.relativeTime}${c.refs.length ? '\n' + c.refs.join(', ') : ''}\n${c.subject}`"
-              @click="selectCommit(c)"
-            >
-              <svg
-                class="lane-svg"
-                :width="svgWidth"
-                :height="ROW_HEIGHT"
-                :style="{ flex: `0 0 ${svgWidth}px` }"
-                :viewBox="`0 0 ${svgWidth} ${ROW_HEIGHT}`"
+            <template v-for="it in visibleWindow.rows" :key="it.key">
+              <!-- Commit row -->
+              <div
+                v-if="it.kind === 'commit'"
+                class="row commit-row"
+                tabindex="0"
+                :data-selected="selectedKey === it.key"
+                :data-head="it.c.isHead"
+                :style="{ height: `${ROW_H}px` }"
+                :title="tooltip(it.c)"
+                @click="toggleCommit(it.c)"
+                @keydown.enter="toggleCommit(it.c)"
+                @contextmenu.prevent="openCommitMenu($event, it.c)"
               >
-                <!-- Pass-through vertical rails -->
-                <line
-                  v-for="pl in c.passLanes"
-                  :key="'p-' + pl"
-                  :x1="laneX(pl)"
-                  y1="0"
-                  :x2="laneX(pl)"
-                  y2="24"
-                  :stroke="laneColor(pl)"
-                  stroke-width="1.5"
-                  stroke-opacity="0.55"
-                />
-
-                <!-- Incoming curves from top into this commit -->
-                <path
-                  v-for="il in c.incomingLanes"
-                  :key="'i-' + il"
-                  :d="topCurve(il, c.lane)"
-                  fill="none"
-                  :stroke="laneColor(il)"
-                  stroke-width="1.5"
-                  stroke-opacity="0.72"
-                />
-
-                <!-- Dotted connector from Working Changes into HEAD -->
-                <line
-                  v-if="c.isHead && dirtyCount > 0 && !filterQuery.trim() && !c.incomingLanes.includes(c.lane)"
-                  :x1="laneX(c.lane)"
-                  y1="0"
-                  :x2="laneX(c.lane)"
-                  y2="8"
-                  stroke="#E2C08D"
-                  stroke-width="1.4"
-                  stroke-dasharray="2 2"
-                  stroke-opacity="0.7"
-                />
-
-                <!-- Outgoing Bézier curves to parents -->
-                <path
-                  v-for="(pl, idx) in c.parentLanes"
-                  :key="'o-' + idx + '-' + pl"
-                  :d="bottomCurve(c.lane, pl)"
-                  fill="none"
-                  :stroke="laneColor(pl)"
-                  stroke-width="1.5"
-                  stroke-opacity="0.72"
-                />
-
-                <!-- Commit dot: double-ring for HEAD, hollow-center for merge, solid for regular -->
-                <circle
-                  v-if="c.isHead"
-                  :cx="laneX(c.lane)"
-                  cy="12"
-                  r="5"
-                  fill="none"
-                  :stroke="laneColor(c.lane)"
-                  stroke-width="1.2"
-                  stroke-opacity="0.7"
-                />
-                <circle
-                  :cx="laneX(c.lane)"
-                  cy="12"
-                  :r="c.isHead ? 2.7 : 3.2"
-                  :fill="c.parents.length > 1 ? '#121212' : laneColor(c.lane)"
-                  :stroke="c.parents.length > 1 ? laneColor(c.lane) : '#121212'"
-                  :stroke-width="c.parents.length > 1 ? 1.6 : 1.1"
-                />
-              </svg>
-
-              <span class="subj">{{ c.subject }}</span>
-
-              <span v-if="c.refs.length" class="refs-inline">
-                <span
-                  v-for="r in c.refs.slice(0, 2)"
-                  :key="r"
-                  class="ref-tag mono"
-                  :data-kind="refKind(r)"
-                >
-                  {{ cleanRefLabel(r) }}
+                <svg class="lane-svg" :width="svgWidth" :height="ROW_H" :viewBox="`0 0 ${svgWidth} ${ROW_H}`">
+                  <line
+                    v-for="pl in it.c.passLanes"
+                    :key="'p' + pl"
+                    :x1="laneX(pl)" y1="0" :x2="laneX(pl)" :y2="ROW_H"
+                    :stroke="laneColor(pl)" stroke-width="1.5"
+                  />
+                  <path
+                    v-for="il in it.c.incomingLanes"
+                    :key="'i' + il"
+                    :d="topCurve(il, it.c.lane)"
+                    fill="none" :stroke="laneColor(il)" stroke-width="1.5"
+                  />
+                  <line
+                    v-if="it.c.isHead && showWorking && !it.c.incomingLanes.includes(it.c.lane)"
+                    :x1="laneX(it.c.lane)" y1="0" :x2="laneX(it.c.lane)" :y2="MID - 4"
+                    stroke="#E2C08D" stroke-width="1.4" stroke-dasharray="2 2"
+                  />
+                  <!-- Expanded: keep the lane straight down through the file rows. -->
+                  <template v-if="it.open">
+                    <line
+                      v-if="it.c.parentLanes.length"
+                      :x1="laneX(it.c.lane)" :y1="MID" :x2="laneX(it.c.lane)" :y2="ROW_H"
+                      :stroke="laneColor(it.c.lane)" stroke-width="1.5"
+                    />
+                  </template>
+                  <template v-else>
+                    <path
+                      v-for="(pl, idx) in it.c.parentLanes"
+                      :key="'o' + idx"
+                      :d="bottomCurve(it.c.lane, pl)"
+                      fill="none" :stroke="laneColor(pl)" stroke-width="1.5"
+                    />
+                  </template>
+                  <circle
+                    v-if="it.c.isHead"
+                    :cx="laneX(it.c.lane)" :cy="MID" r="4.2"
+                    fill="#000" :stroke="laneColor(it.c.lane)" stroke-width="1.8"
+                  />
+                  <circle
+                    v-else
+                    :cx="laneX(it.c.lane)" :cy="MID" r="3.4"
+                    :fill="it.c.parents.length > 1 ? '#000' : laneColor(it.c.lane)"
+                    :stroke="laneColor(it.c.lane)" stroke-width="1.5"
+                  />
+                </svg>
+                <span class="subj">{{ it.c.subject }}</span>
+                <span class="author">{{ it.c.author }}</span>
+                <span v-if="it.c.refs.length" class="refs">
+                  <span
+                    v-for="r in it.c.refs.slice(0, 2)"
+                    :key="r"
+                    class="ref-pill"
+                    :data-kind="refKind(r)"
+                    :style="{ '--lane': laneColor(it.c.lane) }"
+                  >
+                    <i class="codicon" :class="refIcon[refKind(r)]" />{{ cleanRef(r) }}
+                  </span>
                 </span>
-              </span>
+              </div>
 
-              <span class="commit-meta mono">{{ c.shortHash }} · {{ c.relativeTime }}</span>
-            </div>
+              <!-- Changed file inside an expanded commit -->
+              <div
+                v-else-if="it.kind === 'file'"
+                class="row file-row"
+                tabindex="0"
+                :data-selected="selectedKey === it.key"
+                :data-status="it.f.status"
+                :style="{ height: `${ROW_H}px` }"
+                :title="`${it.f.path} • ${it.f.status}`"
+                @click="openFileDiff(it.c, it.f)"
+                @keydown.enter="openFileDiff(it.c, it.f)"
+                @contextmenu.prevent="openFileMenu($event, it.c, it.f)"
+              >
+                <svg class="lane-svg" :width="svgWidth" :height="ROW_H" :viewBox="`0 0 ${svgWidth} ${ROW_H}`">
+                  <line
+                    v-for="pl in it.c.passLanes"
+                    :key="'p' + pl"
+                    :x1="laneX(pl)" y1="0" :x2="laneX(pl)" :y2="ROW_H"
+                    :stroke="laneColor(pl)" stroke-width="1.5"
+                  />
+                  <template v-if="!it.last">
+                    <line
+                      v-if="it.c.parentLanes.length"
+                      :x1="laneX(it.c.lane)" y1="0" :x2="laneX(it.c.lane)" :y2="ROW_H"
+                      :stroke="laneColor(it.c.lane)" stroke-width="1.5"
+                    />
+                  </template>
+                  <template v-else>
+                    <path
+                      v-for="(pl, idx) in it.c.parentLanes"
+                      :key="'t' + idx"
+                      :d="throughCurve(it.c.lane, pl)"
+                      fill="none" :stroke="laneColor(pl)" stroke-width="1.5"
+                    />
+                  </template>
+                </svg>
+                <i class="codicon codicon-file ficon" :style="{ color: fileAccent(it.f.path) }" />
+                <span class="fname">{{ baseName(it.f.path) }}</span>
+                <span v-if="dirName(it.f.path)" class="fdir">{{ dirName(it.f.path) }}</span>
+                <span class="row-actions">
+                  <button
+                    v-if="it.f.status !== 'D'"
+                    class="ico-btn"
+                    title="Open File"
+                    @click.stop="emit('openFile', it.f.path)"
+                  >
+                    <i class="codicon codicon-go-to-file" />
+                  </button>
+                </span>
+                <span class="fstatus">{{ it.f.status }}</span>
+              </div>
+
+              <div v-else class="row note-row" :style="{ height: `${ROW_H}px` }">
+                <svg class="lane-svg" :width="svgWidth" :height="ROW_H" :viewBox="`0 0 ${svgWidth} ${ROW_H}`">
+                  <line
+                    v-for="pl in it.c.parentLanes.slice(0, 1)"
+                    :key="pl"
+                    :x1="laneX(it.c.lane)" y1="0" :x2="laneX(pl)" :y2="ROW_H"
+                    :stroke="laneColor(pl)" stroke-width="1.5"
+                  />
+                </svg>
+                <span class="note">{{ it.text }}</span>
+              </div>
+            </template>
           </div>
         </div>
       </div>
-
-      <!-- Inline VS Code Commit Details Drawer -->
-      <div v-if="selectedCommit" class="commit-detail">
-        <div class="detail-head">
-          <span class="detail-subj" :title="selectedCommit.subject">{{ selectedCommit.subject }}</span>
-          <button class="detail-close" title="Close details" @click="selectedHash = null">×</button>
-        </div>
-        <div class="detail-meta mono">
-          <span>{{ selectedCommit.author }} · {{ selectedCommit.relativeTime }}</span>
-          <button
-            class="sha-pill mono"
-            title="Copy full commit SHA"
-            @click="copyHash(selectedCommit.hash, selectedCommit.shortHash)"
-          >
-            {{ selectedCommit.shortHash }}
-          </button>
-        </div>
-
-        <div v-if="selectedCommit.refs.length" class="detail-refs">
-          <span
-            v-for="r in selectedCommit.refs"
-            :key="r"
-            class="ref-tag mono"
-            :data-kind="refKind(r)"
-          >
-            {{ cleanRefLabel(r) }}
-          </span>
-        </div>
-
-        <div class="detail-files">
-          <div v-if="loadingFiles" class="detail-empty">Loading changed files…</div>
-          <div v-else-if="!selectedFiles.length" class="detail-empty">No file changes in commit.</div>
-          <button
-            v-for="f in selectedFiles"
-            :key="f.path"
-            class="cfile-row"
-            :data-status="f.status"
-            :title="`Inspect diff for ${f.path}`"
-            @click="emit('openCommitDiff', selectedCommit, f.path)"
-          >
-            <span class="cfile-name">
-              {{ baseName(f.path) }}
-              <span v-if="dirName(f.path)" class="cfile-dir">{{ dirName(f.path) }}</span>
-            </span>
-            <span class="cfile-status mono">{{ f.status }}</span>
-          </button>
-        </div>
-      </div>
     </template>
+
+    <ContextMenu
+      :open="menu !== null"
+      :x="menu?.x ?? 0"
+      :y="menu?.y ?? 0"
+      :items="menu?.items ?? []"
+      @select="(id) => menu?.run(id)"
+      @close="menu = null"
+    />
+    <QuickInput
+      :open="prompt !== null"
+      :placeholder="prompt?.placeholder ?? ''"
+      :prompt="prompt?.text ?? ''"
+      @submit="(v) => prompt?.run(v)"
+      @close="prompt = null"
+    />
   </section>
 </template>
 
 <style scoped>
 .graph-wrap {
+  --git-M: #e2c08d;
+  --git-A: #73c991;
+  --git-D: #c74e39;
+  --git-R: #73c991;
   height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  position: relative;
-  container-type: inline-size;
+  font-size: 13px;
+  color: #cccccc;
 }
 
 .graph-title-bar {
-  height: 24px;
-  flex: 0 0 24px;
+  flex: 0 0 22px;
+  height: 22px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 6px;
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 8px 0 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
   cursor: pointer;
+  user-select: none;
 }
 
 .title-left {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+  min-width: 0;
 }
 
-.chev {
-  color: var(--ink-muted);
-  transition: transform 140ms var(--ease-out-expo);
-}
-
-.chev[data-open="true"] {
-  transform: rotate(90deg);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .chev {
-    transition: none;
-  }
+.title-left .codicon {
+  font-size: 16px;
 }
 
 .graph-title {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--vscode-fg-muted);
+  letter-spacing: 0.02em;
 }
 
 .toolbar {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
+  min-width: 0;
 }
 
 .ico-btn {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 0;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
-  color: var(--vscode-fg-muted);
+  color: #cccccc;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, transform var(--dur-press) var(--ease-out-quad);
+}
+
+.ico-btn .codicon {
+  font-size: 16px;
+}
+
+.ico-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .ico-btn[data-active="true"] {
-  background: var(--vscode-selection);
-  color: var(--vscode-fg);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .ico-btn:hover:not(:disabled) {
-    background: var(--bg-elevated);
-    color: var(--vscode-fg);
-  }
-}
-
-.ico-btn:active:not(:disabled) {
-  transform: scale(0.97);
-}
-
-.ico-btn:focus-visible {
-  outline: 1px solid var(--vscode-focus);
-  outline-offset: -1px;
-}
-
-.graph-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 4px 8px;
-  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(90, 93, 94, 0.31);
 }
 
 .branch-btn {
+  height: 22px;
+  min-width: 0;
+  max-width: 120px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  color: var(--vscode-fg);
-  border-radius: 4px;
-  padding: 2px 7px;
-  font-size: 10.5px;
+  gap: 3px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #cccccc;
+  font: inherit;
+  font-size: 12px;
   cursor: pointer;
-  min-width: 0;
-  max-width: calc(100% - 36px);
-  transition: transform var(--dur-press) var(--ease-out-quad), background-color 120ms ease;
+}
+
+.branch-btn .codicon {
+  font-size: 14px;
 }
 
 .branch-label {
@@ -613,407 +696,247 @@ function dirName(p: string) {
   white-space: nowrap;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .branch-btn:hover {
-    background: var(--bg-hover);
-  }
-}
-
-.branch-btn:active {
-  transform: scale(0.97);
-}
-
-.branch-btn:focus-visible {
-  outline: 1px solid var(--vscode-focus);
-}
-
 .ab {
-  color: var(--vscode-focus);
-  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #8b949e;
 }
 
-.count-pill {
-  font-size: 9.5px;
-  padding: 0 5px;
-  border-radius: 8px;
-  background: var(--bg-elevated);
-  color: var(--vscode-fg-muted);
+@media (hover: hover) and (pointer: fine) {
+  .ico-btn:hover:not(:disabled),
+  .branch-btn:hover {
+    background: rgba(90, 93, 94, 0.31);
+  }
 }
 
 .filter-bar {
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 4px 8px 4px 20px;
 }
 
-.filter-input {
+.filter-input,
+.branch-input {
   width: 100%;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 4px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-canvas);
-  color: var(--vscode-fg);
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid #3c3c3c;
+  border-radius: 2px;
+  background: #1a1a1a;
+  color: #cccccc;
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   outline: none;
 }
 
-.filter-input:focus {
-  border-color: var(--vscode-focus);
+.filter-input:focus,
+.branch-input:focus {
+  border-color: #0078d4;
 }
 
 .branch-pop {
-  position: absolute;
-  top: 54px;
-  left: 8px;
-  right: 8px;
-  z-index: 15;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  margin: 2px 8px 6px 20px;
+  border: 1px solid #454545;
   border-radius: 6px;
-  padding: 6px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  background: #1f1f1f;
+  padding: 4px;
+  max-height: 200px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  transform-origin: top left;
-  animation: pop-in 160ms var(--ease-out-expo);
-}
-
-@keyframes pop-in {
-  from {
-    opacity: 0;
-    transform: scale(0.95);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .branch-pop {
-    animation: pop-fade 120ms ease;
-  }
-  @keyframes pop-fade {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-}
-
-.new-branch-row {
-  display: flex;
-  gap: 4px;
-}
-
-.branch-input {
-  flex: 1 1 auto;
-  height: 22px;
-  padding: 0 6px;
-  border-radius: 4px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-canvas);
-  color: var(--vscode-fg);
-  font-size: 11px;
-  outline: none;
-}
-
-.branch-input:focus {
-  border-color: var(--vscode-focus);
-}
-
-.create-btn {
-  height: 22px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 4px;
-  background: var(--vscode-accent);
-  color: #ffffff;
-  font-size: 10.5px;
-  font-weight: 500;
-  cursor: pointer;
 }
 
 .branch-list {
-  max-height: 140px;
   overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  margin-top: 4px;
 }
 
 .branch-item {
+  width: 100%;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
   border: 0;
-  background: transparent;
-  color: var(--vscode-fg-muted);
-  text-align: left;
-  padding: 3px 6px;
   border-radius: 4px;
-  font-size: 11px;
+  background: transparent;
+  color: #cccccc;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
   cursor: pointer;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .branch-item:hover {
-    background: var(--bg-hover);
-    color: var(--vscode-fg);
-  }
-}
-
-.branch-item[data-current="true"] {
-  background: var(--vscode-selection);
-  color: #ffffff;
+.branch-item:hover {
+  background: #0078d4;
+  color: #fff;
 }
 
 .graph-scroll {
-  flex: 1 1 auto;
+  flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 2px 0;
 }
 
-.commit-row {
+.row {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   padding-right: 8px;
-  font-size: 11.5px;
-  color: var(--vscode-fg);
+  white-space: nowrap;
   cursor: pointer;
-  transition: background-color 100ms ease;
+  outline: none;
+}
+
+.lane-svg {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  overflow: visible;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .commit-row:hover {
-    background: var(--bg-elevated);
+  .row:hover {
+    background: #2a2d2e;
+  }
+  .file-row:hover .row-actions {
+    display: inline-flex;
   }
 }
 
-.commit-row[data-selected="true"] {
-  background: var(--vscode-selection);
-  color: #ffffff;
+.row[data-selected="true"] {
+  background: #37373d;
 }
 
-.working-row {
-  height: 24px;
-  cursor: default;
-}
-
-.working-label {
-  color: var(--vscode-git-modified);
-  font-style: italic;
-}
-
-.working-cnt {
-  font-size: 9.5px;
-  padding: 0 5px;
-  border-radius: 8px;
-  background: rgba(226, 192, 141, 0.16);
-  color: var(--vscode-git-modified);
+.row:focus-visible {
+  background: #04395e;
+  box-shadow: inset 0 0 0 1px #0078d4;
 }
 
 .subj {
-  flex: 1 1 auto;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.commit-row[data-head="true"] .subj {
+  font-weight: 600;
+}
+
+.author {
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 12px;
+  opacity: 0.7;
 }
 
-.refs-inline {
+.working-label {
+  flex: 1;
+  font-style: italic;
+  color: #e2c08d;
+}
+
+.count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 11px;
+  background: #616161;
+  color: #f8f8f8;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.refs {
+  display: inline-flex;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+/* VS Code ref badges: rounded pill in the lane color, icon + name. */
+.ref-pill {
+  height: 18px;
+  max-width: 110px;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
-}
-
-.ref-tag {
-  font-size: 9.5px;
-  padding: 0 5px;
-  border-radius: 3px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  color: var(--vscode-fg);
-  max-width: 78px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ref-tag[data-kind="current"] {
-  background: rgba(0, 122, 204, 0.24);
-  border-color: var(--vscode-focus);
+  gap: 2px;
+  padding: 0 6px 0 3px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--lane) 22%, transparent);
+  border: 1px solid var(--lane);
   color: #ffffff;
-}
-
-.ref-tag[data-kind="remote"] {
-  background: rgba(139, 148, 158, 0.12);
-  border-color: rgba(139, 148, 158, 0.3);
-  color: var(--vscode-fg-muted);
-}
-
-.ref-tag[data-kind="tag"] {
-  background: rgba(226, 192, 141, 0.15);
-  border-color: rgba(226, 192, 141, 0.4);
-  color: var(--vscode-git-modified);
-}
-
-.commit-meta {
-  font-size: 10px;
-  color: var(--vscode-fg-muted);
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-@container (max-width: 340px) {
-  .commit-meta {
-    display: none;
-  }
-}
-
-/* Inline Commit Details Inspector */
-.commit-detail {
-  flex: 0 0 auto;
-  max-height: 48%;
-  border-top: 1px solid var(--border-strong);
-  background: var(--bg-canvas);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.detail-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 6px 8px 2px;
-}
-
-.detail-subj {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--vscode-fg);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.detail-close {
-  width: 18px;
-  height: 18px;
-  border: 0;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--vscode-fg-muted);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .detail-close:hover {
-    background: var(--bg-hover);
-    color: var(--vscode-fg);
-  }
-}
-
-.detail-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 0 8px 5px;
-  font-size: 10px;
-  color: var(--vscode-fg-muted);
-}
-
-.sha-pill {
-  border: 1px solid var(--border-strong);
-  border-radius: 3px;
-  background: var(--bg-elevated);
-  color: var(--vscode-focus);
-  padding: 0 5px;
-  font-size: 10px;
-  cursor: pointer;
-  transition: transform var(--dur-press) var(--ease-out-quad);
-}
-
-.sha-pill:active {
-  transform: scale(0.97);
-}
-
-.detail-refs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 0 8px 5px;
-}
-
-.detail-files {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  border-top: 1px solid var(--border-subtle);
-  padding: 3px 0 6px;
-}
-
-.detail-empty {
-  padding: 6px 8px;
   font-size: 11px;
-  color: var(--vscode-fg-muted);
-}
-
-.cfile-row {
-  width: 100%;
-  height: 22px;
-  padding: 0 8px;
-  border: 0;
-  background: transparent;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  cursor: pointer;
-  text-align: left;
-  font-size: 11.5px;
-  color: var(--vscode-fg);
-}
-
-.cfile-row[data-status="M"] {
-  color: var(--vscode-git-modified);
-}
-
-.cfile-row[data-status="A"] {
-  color: var(--vscode-git-untracked);
-}
-
-.cfile-row[data-status="D"] {
-  color: var(--vscode-git-deleted);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .cfile-row:hover {
-    background: var(--bg-elevated);
-  }
-}
-
-.cfile-name {
-  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.cfile-dir {
-  margin-left: 5px;
-  font-size: 10px;
-  color: var(--vscode-fg-muted);
+.ref-pill .codicon {
+  font-size: 13px;
 }
 
-.cfile-status {
-  font-size: 10px;
-  font-weight: 700;
-  flex-shrink: 0;
+.ref-pill[data-kind="remote"] {
+  --lane: #8b949e;
+}
+
+.ref-pill[data-kind="tag"] {
+  --lane: #e2c08d;
+}
+
+.file-row {
+  --ink: #cccccc;
+}
+
+.file-row[data-status="M"] { --ink: var(--git-M); }
+.file-row[data-status="A"] { --ink: var(--git-A); }
+.file-row[data-status="R"] { --ink: var(--git-R); }
+.file-row[data-status="D"] { --ink: var(--git-D); }
+.file-row[data-status="D"] .fname { text-decoration: line-through; }
+
+.ficon {
+  flex: 0 0 16px;
+  font-size: 14px;
+  margin-left: 4px;
+}
+
+.fname {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+}
+
+.fdir {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.row-actions {
+  display: none;
+}
+
+.file-row[data-selected="true"] .row-actions {
+  display: inline-flex;
+}
+
+.fstatus {
+  flex: 0 0 14px;
+  margin-left: auto;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.note {
+  font-size: 12px;
+  opacity: 0.7;
+  margin-left: 4px;
 }
 </style>

@@ -23,6 +23,7 @@ import {
 import type {
   BranchInfo,
   ChangedFile,
+  CommitAction,
   CommitRow,
   DocumentSnapshot,
   OpenTab,
@@ -100,6 +101,29 @@ function onEditorKeydown(e: KeyboardEvent) {
     e.preventDefault();
     if (e.shiftKey) activeEditor.prevChange();
     else activeEditor.nextChange();
+  }
+}
+
+/** VS Code: "name (parent) ↔ name (hash)"; a root commit has no parent side. */
+function commitTabSuffix(t: OpenTab): string {
+  const name = t.path.slice(t.path.lastIndexOf("/") + 1);
+  return t.parentHash
+    ? `(${t.parentHash.slice(0, 7)}) ↔ ${name} (${t.commitShortHash})`
+    : `(${t.commitShortHash})`;
+}
+
+function commitActionLabel(action: CommitAction, c: CommitRow, name: string | null): string {
+  switch (action) {
+    case "createBranch":
+      return `Created and switched to ${name}`;
+    case "createTag":
+      return `Tagged ${c.shortHash} as ${name}`;
+    case "checkoutDetached":
+      return `Checked out ${c.shortHash} (detached)`;
+    case "cherryPick":
+      return `Cherry-picked ${c.shortHash}`;
+    default:
+      return "Done";
   }
 }
 
@@ -740,6 +764,10 @@ onUnmounted(() => {
               <ChangesPanel
                 :files="status?.files ?? []"
                 :branch="status?.branch ?? ''"
+                :upstream="status?.upstream ?? null"
+                :ahead="status?.ahead ?? 0"
+                :behind="status?.behind ?? 0"
+                @sync="(op: SyncOp) => runGitAction(() => invoke('git_sync', { cwd: space.cwd, op }), op === 'publish' ? 'Branch published' : 'Synced')"
                 :active-path="activeTab?.path ?? null"
                 :active-mode="activeTab?.mode ?? null"
                 :busy="busy"
@@ -777,6 +805,9 @@ onUnmounted(() => {
                 @sync="(op: SyncOp) => runGitAction(() => invoke('git_sync', { cwd: space.cwd, op }), `git ${op} done`)"
                 @switch-branch="(name, create) => runGitAction(() => invoke('git_switch_branch', { cwd: space.cwd, name, create }), `Switched to ${name}`)"
                 @open-commit-diff="openCommitDiff"
+                @open-file="(p) => openTab(p, 'file', true)"
+                @commit-action="(c: CommitRow, action: CommitAction, name: string | null) => runGitAction(() => invoke('git_commit_action', { cwd: space.cwd, hash: c.hash, action, name }), commitActionLabel(action, c, name))"
+                @refresh="emit('refreshGit')"
                 @toast="(m) => emit('toast', m)"
               />
             </div>
@@ -811,7 +842,8 @@ onUnmounted(() => {
               <span class="tab-name">{{ t.path.slice(t.path.lastIndexOf("/") + 1) }}</span>
               <span v-if="t.mode === 'diff'" class="tab-tag">(Working Tree)</span>
               <span v-else-if="t.mode === 'staged'" class="tab-tag">(Index)</span>
-              <span v-else-if="t.mode === 'commit'" class="tab-tag mono">{{ t.commitShortHash }}</span>
+              <span v-else-if="t.mode === 'commit'" class="tab-tag">{{ commitTabSuffix(t) }}</span>
+              <i v-if="t.mode === 'commit' || t.mode === 'staged'" class="codicon codicon-lock tab-lock" title="Read-only" />
               <span v-if="t.dirty" class="dirty-dot" />
               <button class="tab-x" title="Close tab" @click.stop="closeTab(t.key)">×</button>
             </div>
@@ -819,14 +851,14 @@ onUnmounted(() => {
 
           <div class="editor-tools">
             <template v-if="activeTab && activeTab.mode !== 'file'">
-              <button class="act-btn" title="Previous Change (Shift+Alt+F5)" @click="activeEditor?.prevChange()">
+              <button class="ed-act" title="Previous Change (Shift+Alt+F5)" @click="activeEditor?.prevChange()">
                 <i class="codicon codicon-arrow-up" />
               </button>
-              <button class="act-btn" title="Next Change (Alt+F5)" @click="activeEditor?.nextChange()">
+              <button class="ed-act" title="Next Change (Alt+F5)" @click="activeEditor?.nextChange()">
                 <i class="codicon codicon-arrow-down" />
               </button>
               <button
-                class="act-btn"
+                class="ed-act"
                 :data-on="diffCollapse"
                 :title="diffCollapse ? 'Show Unchanged Regions' : 'Collapse Unchanged Regions'"
                 @click="toggleDiffCollapse"
@@ -834,7 +866,7 @@ onUnmounted(() => {
                 <i class="codicon" :class="diffCollapse ? 'codicon-unfold' : 'codicon-fold'" />
               </button>
               <button
-                class="act-btn"
+                class="ed-act"
                 :title="diffLayout === 'split' ? 'Toggle Inline View' : 'Toggle Side-by-Side View'"
                 @click="toggleDiffLayout"
               >
@@ -842,7 +874,7 @@ onUnmounted(() => {
               </button>
               <button
                 v-if="activeTab.mode === 'diff'"
-                class="act-btn"
+                class="ed-act"
                 title="Stage Change at Cursor"
                 @click="stageCurrentHunk"
               >
@@ -850,7 +882,7 @@ onUnmounted(() => {
               </button>
               <button
                 v-if="activeTab.mode !== 'commit'"
-                class="act-btn"
+                class="ed-act"
                 title="Open File"
                 @click="openTab(activeTab.path, 'file', true)"
               >
@@ -859,14 +891,14 @@ onUnmounted(() => {
             </template>
             <button
               v-if="activeTab"
-              class="act-btn"
+              class="ed-act"
               :data-on="minimapOn"
               title="Toggle Minimap"
               @click="toggleMinimap"
             >
               <i class="codicon codicon-map" />
             </button>
-            <button class="act-btn" :data-on="drawerOpen" title="Toggle Terminal (Alt+J)" @click="emit('toggleDrawer')">
+            <button class="ed-act" :data-on="drawerOpen" title="Toggle Terminal (Alt+J)" @click="emit('toggleDrawer')">
               <i class="codicon codicon-terminal" />
             </button>
           </div>
@@ -900,7 +932,12 @@ onUnmounted(() => {
             </dl>
           </div>
           <div ref="editorSlot" class="cm-slot" :style="{ display: activeTab ? 'block' : 'none' }" />
-          <div v-show="activeTab && minimapOn" ref="minimapSlot" class="minimap-slot" />
+          <div
+            v-show="activeTab && minimapOn"
+            ref="minimapSlot"
+            class="minimap-slot"
+            :data-overview="activeTab ? activeTab.mode !== 'file' : false"
+          />
         </div>
       </section>
     </div>
@@ -1246,8 +1283,14 @@ onUnmounted(() => {
   min-width: 0;
   height: 100%;
   overflow: hidden;
-  background: #111111;
-  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.04);
+  background: var(--bg-canvas);
+  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Diffs: VS Code's narrow overview ruler instead of the text minimap. */
+.minimap-slot[data-overview="true"] {
+  flex-basis: 26px;
+  width: 26px;
 }
 
 /* Out of flow: a canvas's 300px intrinsic width must never size the column. */
@@ -1363,7 +1406,7 @@ onUnmounted(() => {
   padding: 4px 6px;
 }
 
-.act-btn {
+.ed-act {
   width: 26px;
   height: 26px;
   display: inline-flex;
@@ -1377,23 +1420,29 @@ onUnmounted(() => {
   font-size: 16px;
   transition: background-color 120ms ease, color 120ms ease;
 }
-.act-btn .codicon {
+.ed-act .codicon {
   font-size: 16px;
 }
 @media (hover: hover) and (pointer: fine) {
-  .act-btn:hover {
+  .ed-act:hover {
     background: rgba(90, 93, 94, 0.31);
   }
 }
-.act-btn:active {
+.ed-act:active {
   background: rgba(90, 93, 94, 0.45);
 }
-.act-btn[data-on="true"] {
+.ed-act[data-on="true"] {
   background: rgba(90, 93, 94, 0.31);
   color: #FFFFFF;
 }
-.act-btn:focus-visible {
+.ed-act:focus-visible {
   outline: 1px solid #0078D4;
   outline-offset: -1px;
+}
+
+.tab-lock {
+  font-size: 12px;
+  opacity: 0.7;
+  margin-left: 2px;
 }
 </style>

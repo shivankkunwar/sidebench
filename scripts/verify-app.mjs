@@ -479,8 +479,8 @@ async function run() {
         // Click a commit in the graph to expand Commit Details & changed files
         commitRows[1]?.click();
         await new Promise((r) => setTimeout(r, 320));
-        const commitFiles = document.querySelectorAll(".commit-detail .cfile-row");
-        const detailOpen = Boolean(document.querySelector(".commit-detail"));
+        const commitFiles = document.querySelectorAll(".graph-wrap .file-row");
+        const detailOpen = commitFiles.length > 0;
         return { changedFiles: rows.length, hasMerge, commits: commitRows.length, hasWorkingRow, detailOpen, commitFileCount: commitFiles.length };
       })()`);
       check(
@@ -593,7 +593,7 @@ async function run() {
         { splitScroll, navBottom, inlineScroll, fileScroll }
       );
 
-      // VS Code minimap: renders the file, marks hunks in its gutter, click jumps there.
+      // Diffs: VS Code overview ruler (narrow, red/green hunk marks, click jumps). Files: text minimap.
       const mini = await cdp.evalJs(`(async () => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         [...document.querySelectorAll(".scm .row")].find((r) => r.textContent.includes("long.ts"))?.click();
@@ -603,14 +603,15 @@ async function run() {
         if (!c || !sc) return { exists: false };
         sc.scrollTop = 0;
         await wait(200);
-        const img = c.getContext("2d").getImageData(0, 0, Math.max(1, Math.round(3 * devicePixelRatio)), c.height).data;
-        let hunkPx = 0;
-        for (let i = 3; i < img.length; i += 4) if (img[i] > 0) hunkPx++;
-        const text = c.getContext("2d").getImageData(Math.round(8 * devicePixelRatio), 0, 20, 40).data;
-        let inkPx = 0;
-        for (let i = 3; i < text.length; i += 4) if (text[i] > 0) inkPx++;
+        const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+        let red = 0, green = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i] > 180 && d[i + 1] < 120) red++;
+          if (d[i + 1] > 120 && d[i] < 100) green++;
+        }
+        const signs = { add: document.querySelectorAll(".editor-host .cm-sign-add").length, del: document.querySelectorAll(".editor-host .cm-sign-del").length };
         const r = c.getBoundingClientRect();
-        return { exists: true, w: Math.round(r.width), hunkPx, inkPx, click: { x: r.left + r.width / 2, y: r.top + r.height * 0.95 } };
+        return { exists: true, w: Math.round(r.width), red, green, signs, click: { x: r.left + r.width / 2, y: r.top + r.height * 0.95 } };
       })()`);
       let miniScroll = 0;
       if (mini?.exists) {
@@ -619,13 +620,26 @@ async function run() {
         await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: mini.click.x, y: mini.click.y, button: "left", clickCount: 1 });
         await sleep(250);
         miniScroll = await cdp.evalJs(`Math.round((document.querySelector(".editor-host .cm-mergeView") ?? document.querySelector(".editor-host .cm-scroller")).scrollTop)`);
-        await cdp.screenshot("verify-minimap.png");
+        await cdp.screenshot("verify-overview.png");
       }
       check(
-        "vscode_minimap_renders_and_jumps",
-        mini?.exists && mini.w >= 60 && mini.w <= 120 && mini.hunkPx > 0 && mini.inkPx > 0 && miniScroll > 1000,
+        "vscode_diff_overview_ruler_and_signs",
+        mini?.exists && mini.w >= 16 && mini.w <= 40 && mini.red > 0 && mini.green > 0 && miniScroll > 1000 && mini.signs.add > 0 && mini.signs.del > 0,
         { ...mini, miniScroll }
       );
+      const fileMini = await cdp.evalJs(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        document.querySelector('.editor-tools button[title="Open File"]')?.click();
+        await wait(500);
+        const c = document.querySelector(".minimap-slot canvas");
+        if (!c) return { exists: false };
+        const d = c.getContext("2d").getImageData(Math.round(8 * devicePixelRatio), 0, 30, 60).data;
+        let ink = 0;
+        for (let i = 3; i < d.length; i += 4) if (d[i] > 0) ink++;
+        return { exists: true, w: Math.round(c.getBoundingClientRect().width), ink };
+      })()`);
+      check("vscode_file_minimap", fileMini?.exists && fileMini.w >= 60 && fileMini.w <= 120 && fileMini.ink > 0, fileMini);
+      await cdp.screenshot("verify-minimap.png");
 
       // VS Code group actions: Stage All Changes, then Unstage All Changes restores the tree.
       const groupActions = await cdp.evalJs(`(async () => {
@@ -650,13 +664,56 @@ async function run() {
 
       // Click a changed file inside Commit Details to verify opening a historical commit diff tab!
       const commitDiffOpen = await cdp.evalJs(`(async () => {
-        document.querySelector(".commit-detail .cfile-row")?.click();
+        document.querySelector(".graph-wrap .file-row")?.click();
         await new Promise((r) => setTimeout(r, 300));
         const activeTabText = document.querySelector(".tab[data-active='true']")?.textContent?.trim() ?? "";
         const hasMerge = Boolean(document.querySelector(".cm-mergeView"));
         return { activeTabText, hasMerge };
       })()`);
       check("git_graph_open_commit_diff", commitDiffOpen?.hasMerge && commitDiffOpen?.activeTabText.length > 0, commitDiffOpen);
+
+      // Graph right-click menu: Copy Commit ID, then Create Tag... through the quick input.
+      const rightClick = async (selector) => {
+        const pt = await cdp.evalJs(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.left + Math.min(60, r.width / 2), y: r.top + r.height / 2 };
+        })()`);
+        if (!pt) return false;
+        await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "right", clickCount: 1 });
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "right", clickCount: 1 });
+        await sleep(200);
+        return true;
+      };
+      const graphRow = '.graph-wrap .commit-row:not(.working-row)';
+      await rightClick(graphRow);
+      const menuItems = await cdp.evalJs(`[...document.querySelectorAll(".ctx-menu .ctx-item")].map((b) => b.textContent.trim())`);
+      await cdp.evalJs(`[...document.querySelectorAll(".ctx-menu .ctx-item")].find((b) => b.textContent.includes("Copy Commit ID"))?.click(); true`);
+      await sleep(300);
+      const copiedToast = await cdp.evalJs(`document.querySelector(".toast")?.textContent ?? ""`);
+      await rightClick(graphRow);
+      await cdp.evalJs(`[...document.querySelectorAll(".ctx-menu .ctx-item")].find((b) => b.textContent.includes("Create Tag"))?.click(); true`);
+      await sleep(250);
+      await cdp.send("Input.insertText", { text: "v-verify" });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await sleep(1800);
+      const tagged = await cdp.evalJs(`[...document.querySelectorAll(".graph-wrap .ref-pill")].some((p) => p.textContent.includes("v-verify"))`);
+      await rightClick(".graph-wrap .file-row");
+      const fileMenu = await cdp.evalJs(`[...document.querySelectorAll(".ctx-menu .ctx-item")].map((b) => b.textContent.trim())`);
+      await cdp.keyPress({ code: "Escape", key: "Escape", windowsVirtualKeyCode: 27 });
+      await sleep(120);
+      check(
+        "graph_context_menus_copy_and_tag",
+        menuItems?.includes("Copy Commit ID") && menuItems?.includes("Copy Commit Message") && menuItems?.includes("Create Branch...") &&
+          /Copied/.test(copiedToast) && tagged && fileMenu?.includes("Open Changes") && fileMenu?.includes("Copy Relative Path"),
+        { menuItems, copiedToast, tagged, fileMenu }
+      );
+      await cdp.screenshot("verify-graph-expanded.png");
+
+      const activitySize = await cdp.evalJs(`[...document.querySelectorAll(".activity-bar .act-btn")].map((b) => Math.round(b.getBoundingClientRect().width))`);
+      check("activity_bar_buttons_full_size", activitySize?.length >= 3 && activitySize.every((w) => w >= 36), { activitySize });
 
       // Alt+B -> toggle VS Code sidebar closed & open
       await cdp.keyPress({ modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
