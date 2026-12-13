@@ -1,6 +1,13 @@
 import { basicSetup, EditorView } from "codemirror";
 import { Compartment, EditorState } from "@codemirror/state";
-import { MergeView } from "@codemirror/merge";
+import {
+  MergeView,
+  getChunks,
+  getOriginalDoc,
+  goToNextChunk,
+  goToPreviousChunk,
+  unifiedMergeView,
+} from "@codemirror/merge";
 import { HighlightStyle, syntaxHighlighting, LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import { tags } from "@lezer/highlight";
@@ -57,21 +64,40 @@ const oledTheme = EditorView.theme(
       height: "100%",
       overflow: "hidden",
     },
-    ".cm-changedLine": {
-      backgroundColor: "rgba(46, 160, 67, 0.16)",
+    // VS Code Dark Modern diff colors: line tint + stronger tint on the exact changed text.
+    "&.cm-merge-a .cm-changedLine, .cm-deletedChunk": {
+      backgroundColor: "rgba(255, 0, 0, 0.2)",
     },
-    ".cm-merge-a .cm-changedLine": {
-      backgroundColor: "rgba(248, 81, 73, 0.16)",
+    "&.cm-merge-b .cm-changedLine, .cm-inlineChangedLine": {
+      backgroundColor: "rgba(155, 185, 85, 0.2)",
     },
-    ".cm-changedText": {
-      backgroundColor: "rgba(46, 160, 67, 0.34)",
+    // `background` (not -color) so the library's 2px gradient underline is replaced.
+    "&.cm-merge-a .cm-changedText, .cm-deletedChunk .cm-deletedText, .cm-deletedLine del": {
+      background: "rgba(255, 0, 0, 0.25) !important",
+      textDecoration: "none",
     },
-    ".cm-merge-a .cm-changedText": {
-      backgroundColor: "rgba(248, 81, 73, 0.34)",
+    "&.cm-merge-b .cm-changedText, .cm-insertedLine": {
+      background: "rgba(156, 204, 44, 0.25) !important",
+      textDecoration: "none",
     },
-    ".cm-deletedChunk": {
-      backgroundColor: "rgba(248, 81, 73, 0.12)",
+    // VS Code diagonal fill where one side has lines the other does not.
+    ".cm-mergeSpacer": {
+      backgroundImage:
+        "repeating-linear-gradient(-45deg, rgba(204, 204, 204, 0.08) 0 1px, transparent 1px 8px)",
     },
+    ".cm-changeGutter": { width: "3px", paddingLeft: "0" },
+    "&.cm-merge-a .cm-changedLineGutter, .cm-deletedLineGutter": { background: "#F85149" },
+    "&.cm-merge-b .cm-changedLineGutter, .cm-inlineChangedLineGutter": { background: "#2EA043" },
+    ".cm-collapsedLines": {
+      backgroundColor: "#161616",
+      color: "#8B949E",
+      fontSize: "11.5px",
+      padding: "3px 12px",
+      borderTop: "1px solid rgba(255, 255, 255, 0.06)",
+      borderBottom: "1px solid rgba(255, 255, 255, 0.06)",
+      cursor: "pointer",
+    },
+    ".cm-collapsedLines:hover": { color: "#D4D4D4", backgroundColor: "#1c1c1c" },
     ".cm-merge-revert button": {
       backgroundColor: "#1f1f1f",
       color: "#D4D4D4",
@@ -137,6 +163,8 @@ export interface ActiveEditorHandle {
   markClean(text: string): void;
   jumpToLine(line: number): void;
   getChunkCount(): number;
+  nextChange(): void;
+  prevChange(): void;
   buildNextIndexAfterStageFirstHunk(): string | null;
   destroy(): void;
 }
@@ -211,6 +239,8 @@ export function mountSingleEditor(opts: {
       view.focus();
     },
     getChunkCount: () => 0,
+    nextChange: () => {},
+    prevChange: () => {},
     buildNextIndexAfterStageFirstHunk: () => null,
     destroy: () => view.destroy(),
   };
@@ -221,6 +251,12 @@ export function mountSingleEditor(opts: {
   return handle;
 }
 
+export type DiffLayout = "split" | "inline";
+
+/**
+ * VS Code-style diff: the whole file by default (`collapse` hides unchanged runs),
+ * side-by-side or inline. Left/original is read-only; right is editable unless `rightReadonly`.
+ */
 export function mountMergeEditor(opts: {
   parent: HTMLElement;
   path: string;
@@ -228,90 +264,128 @@ export function mountMergeEditor(opts: {
   rightText: string;
   cleanRightText?: string;
   rightReadonly: boolean;
+  layout: DiffLayout;
+  collapse: boolean;
   line?: number;
   onDirty: (dirty: boolean) => void;
 }): ActiveEditorHandle {
   const langA = new Compartment();
   const langB = new Compartment();
   let initialRight = opts.cleanRightText ?? opts.rightText;
+  const collapseUnchanged = opts.collapse ? { margin: 3, minSize: 4 } : undefined;
 
-  const merge = new MergeView({
-    parent: opts.parent,
-    a: {
-      doc: opts.leftText,
-      extensions: [
-        basicSetup,
-        oledTheme,
-        syntaxHighlighting(oledHighlight),
-        langA.of([]),
-        EditorState.readOnly.of(true),
-        EditorView.editable.of(false),
-      ],
-    },
-    b: {
-      doc: opts.rightText,
-      extensions: [
-        basicSetup,
-        oledTheme,
-        syntaxHighlighting(oledHighlight),
-        langB.of([]),
-        EditorState.readOnly.of(opts.rightReadonly),
-        EditorView.editable.of(!opts.rightReadonly),
-        EditorView.updateListener.of((u) => {
-          if (u.docChanged) {
-            opts.onDirty(u.state.doc.toString() !== initialRight);
-          }
-        }),
-      ],
-    },
-    revertControls: opts.rightReadonly ? undefined : "a-to-b",
-    highlightChanges: true,
-    gutter: true,
-    collapseUnchanged: { margin: 3, minSize: 4 },
-    diffConfig: { scanLimit: 500, timeout: 200 },
-  });
+  const rightExtensions = [
+    basicSetup,
+    oledTheme,
+    syntaxHighlighting(oledHighlight),
+    langB.of([]),
+    EditorState.readOnly.of(opts.rightReadonly),
+    EditorView.editable.of(!opts.rightReadonly),
+    EditorView.updateListener.of((u) => {
+      if (u.docChanged) {
+        opts.onDirty(u.state.doc.toString() !== initialRight);
+      }
+    }),
+  ];
+
+  let merge: MergeView | null = null;
+  let right: EditorView;
+  let left: EditorView | null = null;
+
+  if (opts.layout === "split") {
+    merge = new MergeView({
+      parent: opts.parent,
+      a: {
+        doc: opts.leftText,
+        extensions: [
+          basicSetup,
+          oledTheme,
+          syntaxHighlighting(oledHighlight),
+          langA.of([]),
+          EditorState.readOnly.of(true),
+          EditorView.editable.of(false),
+        ],
+      },
+      b: { doc: opts.rightText, extensions: rightExtensions },
+      revertControls: opts.rightReadonly ? undefined : "a-to-b",
+      highlightChanges: true,
+      gutter: true,
+      collapseUnchanged,
+      diffConfig: { scanLimit: 5000, timeout: 500 },
+    });
+    right = merge.b;
+    left = merge.a;
+  } else {
+    right = new EditorView({
+      parent: opts.parent,
+      state: EditorState.create({
+        doc: opts.rightText,
+        extensions: [
+          ...rightExtensions,
+          unifiedMergeView({
+            original: opts.leftText,
+            highlightChanges: true,
+            gutter: true,
+            mergeControls: false,
+            syntaxHighlightDeletions: true,
+            collapseUnchanged,
+            diffConfig: { scanLimit: 5000, timeout: 500 },
+          }),
+        ],
+      }),
+    });
+  }
 
   void loadLangExtension(opts.path).then((ext) => {
-    if (ext.length) {
-      merge.a.dispatch({ effects: langA.reconfigure(ext) });
-      merge.b.dispatch({ effects: langB.reconfigure(ext) });
-    }
+    if (!ext.length) return;
+    left?.dispatch({ effects: langA.reconfigure(ext) });
+    right.dispatch({ effects: langB.reconfigure(ext) });
   });
 
+  const chunks = () => getChunks(right.state)?.chunks ?? [];
+  const originalText = () =>
+    left ? left.state.doc.toString() : getOriginalDoc(right.state).toString();
+  const go = (cmd: typeof goToNextChunk) => {
+    cmd({ state: right.state, dispatch: (tr) => right.dispatch(tr) });
+    right.dispatch({
+      effects: EditorView.scrollIntoView(right.state.selection.main.head, { y: "center" }),
+    });
+    right.focus();
+  };
+
   const handle: ActiveEditorHandle = {
-    getText: () => merge.b.state.doc.toString(),
+    getText: () => right.state.doc.toString(),
     setRightText: (text: string) => {
-      merge.b.dispatch({
-        changes: { from: 0, to: merge.b.state.doc.length, insert: text },
-      });
+      right.dispatch({ changes: { from: 0, to: right.state.doc.length, insert: text } });
     },
     setLeftText: (text: string) => {
-      merge.a.dispatch({
-        changes: { from: 0, to: merge.a.state.doc.length, insert: text },
-      });
+      if (left) {
+        left.dispatch({ changes: { from: 0, to: left.state.doc.length, insert: text } });
+      }
     },
     markClean: (text: string) => {
       initialRight = text;
-      opts.onDirty(merge.b.state.doc.toString() !== initialRight);
+      opts.onDirty(right.state.doc.toString() !== initialRight);
     },
     jumpToLine: (line: number) => {
-      const clamped = Math.max(1, Math.min(line, merge.b.state.doc.lines));
-      const pos = merge.b.state.doc.line(clamped).from;
-      merge.b.dispatch({
+      const clamped = Math.max(1, Math.min(line, right.state.doc.lines));
+      const pos = right.state.doc.line(clamped).from;
+      right.dispatch({
         selection: { anchor: pos },
         effects: EditorView.scrollIntoView(pos, { y: "center" }),
       });
-      merge.b.focus();
+      right.focus();
     },
-    getChunkCount: () => merge.chunks.length,
+    getChunkCount: () => chunks().length,
+    nextChange: () => go(goToNextChunk),
+    prevChange: () => go(goToPreviousChunk),
     buildNextIndexAfterStageFirstHunk: () => {
-      const chunks = merge.chunks;
-      if (!chunks.length) return null;
-      const cursor = merge.b.state.selection.main.head;
-      const chunk =
-        chunks.find((c) => cursor >= c.fromB && cursor <= c.toB) ?? chunks[0];
-      const aDoc = merge.a.state.doc.toString();
-      const bDoc = merge.b.state.doc.toString();
+      const list = chunks();
+      if (!list.length) return null;
+      const cursor = right.state.selection.main.head;
+      const chunk = list.find((c) => cursor >= c.fromB && cursor <= c.toB) ?? list[0];
+      const aDoc = originalText();
+      const bDoc = right.state.doc.toString();
       // Clamp chunk endpoints because a chunk at EOF can point one past doc length.
       const fromA = Math.min(chunk.fromA, aDoc.length);
       const toA = Math.min(chunk.toA, aDoc.length);
@@ -319,7 +393,7 @@ export function mountMergeEditor(opts: {
       const toB = Math.min(chunk.toB, bDoc.length);
       return aDoc.slice(0, fromA) + bDoc.slice(fromB, toB) + aDoc.slice(toA);
     },
-    destroy: () => merge.destroy(),
+    destroy: () => (merge ? merge.destroy() : right.destroy()),
   };
 
   if (opts.line) {

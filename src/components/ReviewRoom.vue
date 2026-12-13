@@ -10,6 +10,7 @@ import {
   mountMergeEditor,
   mountSingleEditor,
   type ActiveEditorHandle,
+  type DiffLayout,
 } from "../lib/editor";
 import { readStoredNumber, startPointerResize, writeStoredNumber } from "../lib/resize";
 import {
@@ -56,6 +57,47 @@ const sidebarOpen = ref(true);
 const sidebarWidth = ref(readStoredNumber("sb.review.sideW", 268, 180, 520));
 const gitSplitPct = ref(readStoredNumber("sb.review.gitPct", 52, 22, 78));
 const drawerHeight = ref(readStoredNumber("sb.review.drawerH", 220, 120, 520));
+
+// VS Code diff preferences: whole file by default; layout + collapse persist across sessions.
+function readPref(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function writePref(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // storage unavailable
+  }
+}
+const diffLayout = ref<DiffLayout>(readPref("sb.diff.layout", "split") === "inline" ? "inline" : "split");
+const diffCollapse = ref(readPref("sb.diff.collapse", "0") === "1");
+
+function toggleDiffLayout() {
+  diffLayout.value = diffLayout.value === "split" ? "inline" : "split";
+  writePref("sb.diff.layout", diffLayout.value);
+  void loadActiveTab();
+}
+function toggleDiffCollapse() {
+  diffCollapse.value = !diffCollapse.value;
+  writePref("sb.diff.collapse", diffCollapse.value ? "1" : "0");
+  void loadActiveTab();
+}
+function onEditorKeydown(e: KeyboardEvent) {
+  // VS Code: Alt+F5 next change, Shift+Alt+F5 previous change.
+  if (e.key === "F5" && e.altKey && !e.ctrlKey && !e.metaKey && activeEditor) {
+    e.preventDefault();
+    if (e.shiftKey) activeEditor.prevChange();
+    else activeEditor.nextChange();
+  }
+}
+
+async function forEachFile(list: ChangedFile[], run: (f: ChangedFile) => Promise<unknown>) {
+  for (const f of list) await run(f);
+}
 
 const tabs = ref<OpenTab[]>([]);
 const activeTabKey = ref<string | null>(null);
@@ -260,6 +302,8 @@ async function loadActiveTab() {
       loadedKey = tab.key;
       activeEditor = mountMergeEditor({
         parent: editorSlot.value,
+        layout: diffLayout.value,
+        collapse: diffCollapse.value,
         path: tab.path,
         leftText: indexBlob ?? "",
         rightText: draft ?? workSnap.text,
@@ -290,6 +334,8 @@ async function loadActiveTab() {
       loadedKey = tab.key;
       activeEditor = mountMergeEditor({
         parent: editorSlot.value,
+        layout: diffLayout.value,
+        collapse: diffCollapse.value,
         path: tab.path,
         leftText: parentBlob ?? "",
         rightText: commitBlob ?? "",
@@ -306,6 +352,8 @@ async function loadActiveTab() {
       loadedKey = tab.key;
       activeEditor = mountMergeEditor({
         parent: editorSlot.value,
+        layout: diffLayout.value,
+        collapse: diffCollapse.value,
         path: tab.path,
         leftText: headBlob ?? "",
         rightText: indexBlob ?? "",
@@ -679,10 +727,15 @@ onUnmounted(() => {
             <div ref="changesBoxRef" class="git-pane" :style="{ flexBasis: `${gitSplitPct}%` }">
               <ChangesPanel
                 :files="status?.files ?? []"
+                :branch="status?.branch ?? ''"
                 :active-path="activeTab?.path ?? null"
                 :active-mode="activeTab?.mode ?? null"
                 :busy="busy"
                 @open-diff="(p, staged) => openTab(p, staged ? 'staged' : 'diff', false)"
+                @open-file="(p) => openTab(p, 'file', true)"
+                @stage-all="runGitAction(() => invoke('git_stage', { cwd: space.cwd, relPath: '.' }), 'Staged all changes')"
+                @unstage-all="(list: ChangedFile[]) => runGitAction(() => forEachFile(list, (f) => invoke('git_unstage', { cwd: space.cwd, relPath: f.path })), `Unstaged ${list.length} file(s)`)"
+                @discard-all="(list: ChangedFile[]) => runGitAction(() => forEachFile(list, (f) => invoke('git_discard', { cwd: space.cwd, relPath: f.path, untracked: f.untracked })), `Discarded ${list.length} file(s)`)"
                 @stage="(p) => runGitAction(() => invoke('git_stage', { cwd: space.cwd, relPath: p }), `Staged ${p}`)"
                 @unstage="(p) => runGitAction(() => invoke('git_unstage', { cwd: space.cwd, relPath: p }), `Unstaged ${p}`)"
                 @discard="(f: ChangedFile) => runGitAction(() => invoke('git_discard', { cwd: space.cwd, relPath: f.path, untracked: f.untracked }), `Discarded ${f.path}`)"
@@ -728,7 +781,7 @@ onUnmounted(() => {
       </template>
 
       <!-- VS Code Editor + Tabs + Breadcrumbs -->
-      <section class="editor-col">
+      <section class="editor-col" @keydown.capture="onEditorKeydown">
         <div class="tabbar">
           <div class="tabs-scroll" role="tablist">
             <div
@@ -744,8 +797,8 @@ onUnmounted(() => {
               @dblclick="t.preview = false"
             >
               <span class="tab-name">{{ t.path.slice(t.path.lastIndexOf("/") + 1) }}</span>
-              <span v-if="t.mode === 'diff'" class="tab-tag">Working Tree</span>
-              <span v-else-if="t.mode === 'staged'" class="tab-tag">Staged</span>
+              <span v-if="t.mode === 'diff'" class="tab-tag">(Working Tree)</span>
+              <span v-else-if="t.mode === 'staged'" class="tab-tag">(Index)</span>
               <span v-else-if="t.mode === 'commit'" class="tab-tag mono">{{ t.commitShortHash }}</span>
               <span v-if="t.dirty" class="dirty-dot" />
               <button class="tab-x" title="Close tab" @click.stop="closeTab(t.key)">×</button>
@@ -753,23 +806,47 @@ onUnmounted(() => {
           </div>
 
           <div class="editor-tools">
-            <button
-              v-if="activeTab?.mode === 'diff'"
-              class="tool-btn"
-              @click="stageCurrentHunk"
-            >
-              + Stage Hunk
-            </button>
-            <button
-              v-if="activeTab && activeTab.mode !== 'staged' && activeTab.mode !== 'commit'"
-              class="tool-btn"
-              title="Save (Alt+S / Ctrl+S)"
-              @click="saveActive(false)"
-            >
-              Save
-            </button>
-            <button class="tool-btn" title="Quick Shell (Alt+J)" @click="emit('toggleDrawer')">
-              {{ drawerOpen ? "Hide Shell" : "Shell" }}
+            <template v-if="activeTab && activeTab.mode !== 'file'">
+              <button class="act-btn" title="Previous Change (Shift+Alt+F5)" @click="activeEditor?.prevChange()">
+                <i class="codicon codicon-arrow-up" />
+              </button>
+              <button class="act-btn" title="Next Change (Alt+F5)" @click="activeEditor?.nextChange()">
+                <i class="codicon codicon-arrow-down" />
+              </button>
+              <button
+                class="act-btn"
+                :data-on="diffCollapse"
+                :title="diffCollapse ? 'Show Unchanged Regions' : 'Collapse Unchanged Regions'"
+                @click="toggleDiffCollapse"
+              >
+                <i class="codicon" :class="diffCollapse ? 'codicon-unfold' : 'codicon-fold'" />
+              </button>
+              <button
+                class="act-btn"
+                :title="diffLayout === 'split' ? 'Toggle Inline View' : 'Toggle Side-by-Side View'"
+                @click="toggleDiffLayout"
+              >
+                <i class="codicon" :class="diffLayout === 'split' ? 'codicon-diff-single' : 'codicon-diff-sidebyside'" />
+              </button>
+              <button
+                v-if="activeTab.mode === 'diff'"
+                class="act-btn"
+                title="Stage Change at Cursor"
+                @click="stageCurrentHunk"
+              >
+                <i class="codicon codicon-add" />
+              </button>
+              <button
+                v-if="activeTab.mode !== 'commit'"
+                class="act-btn"
+                title="Open File"
+                @click="openTab(activeTab.path, 'file', true)"
+              >
+                <i class="codicon codicon-go-to-file" />
+              </button>
+            </template>
+            <button class="act-btn" :data-on="drawerOpen" title="Toggle Terminal (Alt+J)" @click="emit('toggleDrawer')">
+              <i class="codicon codicon-terminal" />
             </button>
           </div>
         </div>
@@ -1232,5 +1309,39 @@ onUnmounted(() => {
   flex: 1 1 auto;
   min-height: 0;
   padding: 4px 6px;
+}
+
+.act-btn {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #CCCCCC;
+  cursor: pointer;
+  font-size: 16px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.act-btn .codicon {
+  font-size: 16px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .act-btn:hover {
+    background: rgba(90, 93, 94, 0.31);
+  }
+}
+.act-btn:active {
+  background: rgba(90, 93, 94, 0.45);
+}
+.act-btn[data-on="true"] {
+  background: rgba(90, 93, 94, 0.31);
+  color: #FFFFFF;
+}
+.act-btn:focus-visible {
+  outline: 1px solid #0078D4;
+  outline-offset: -1px;
 }
 </style>

@@ -461,7 +461,7 @@ async function run() {
       await cdp.keyPress({ modifiers: 1 | 8, code: "KeyG", key: "G", windowsVirtualKeyCode: 71 });
       await sleep(260);
       const gitView = await cdp.evalJs(`(async () => {
-        const rows = document.querySelectorAll(".changes-panel .file-row");
+        const rows = document.querySelectorAll(".scm .row");
         rows[0]?.click();
         await new Promise((r) => setTimeout(r, 300));
         const hasMerge = Boolean(document.querySelector(".cm-mergeView"));
@@ -485,6 +485,55 @@ async function run() {
         gitView
       );
       await cdp.screenshot("verify-review-git.png");
+
+      // VS Code diff editor: whole file by default, inline/side-by-side + collapse toggles, change nav.
+      const diffTools = await cdp.evalJs(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        document.querySelectorAll(".scm .row")[0]?.click();
+        await wait(350);
+        const btn = (t) => document.querySelector(\`.editor-tools button[title="\${t}"]\`);
+        const wholeFile = document.querySelectorAll(".cm-collapsedLines").length === 0 && Boolean(document.querySelector(".cm-mergeView"));
+        btn("Next Change (Alt+F5)")?.click();
+        btn("Toggle Inline View")?.click();
+        await wait(300);
+        const inline = !document.querySelector(".cm-mergeView") && Boolean(document.querySelector(".editor-host .cm-editor"));
+        btn("Toggle Side-by-Side View")?.click();
+        await wait(300);
+        const backToSplit = Boolean(document.querySelector(".cm-mergeView"));
+        btn("Collapse Unchanged Regions")?.click();
+        await wait(250);
+        const collapseOn = Boolean(btn("Show Unchanged Regions"));
+        btn("Show Unchanged Regions")?.click();
+        await wait(250);
+        return { wholeFile, inline, backToSplit, collapseOn, collapseOff: Boolean(btn("Collapse Unchanged Regions")) };
+      })()`);
+      check(
+        "vscode_diff_whole_file_and_toolbar",
+        diffTools?.wholeFile && diffTools?.inline && diffTools?.backToSplit && diffTools?.collapseOn && diffTools?.collapseOff,
+        diffTools
+      );
+      await cdp.screenshot("verify-review-diff.png");
+
+      // VS Code group actions: Stage All Changes, then Unstage All Changes restores the tree.
+      const groupActions = await cdp.evalJs(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const labels = () => [...document.querySelectorAll(".scm .group-label")].map((e) => e.textContent.trim());
+        const before = labels();
+        document.querySelector('.scm button[title="Stage All Changes"]')?.click();
+        await wait(1400);
+        const afterStage = labels();
+        const unstagedCount = Number(document.querySelectorAll(".scm .count")[1]?.textContent ?? -1);
+        document.querySelector('.scm button[title="Unstage All Changes"]')?.click();
+        await wait(1400);
+        return { before, afterStage, unstagedCount, afterUnstage: labels() };
+      })()`);
+      check(
+        "scm_stage_all_and_unstage_all",
+        groupActions?.afterStage?.includes("Staged Changes") &&
+          groupActions?.unstagedCount === 0 &&
+          !groupActions?.afterUnstage?.includes("Staged Changes"),
+        groupActions
+      );
 
       // Click a changed file inside Commit Details to verify opening a historical commit diff tab!
       const commitDiffOpen = await cdp.evalJs(`(async () => {
