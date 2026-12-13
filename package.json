@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
+    "build:release": "tauri build --no-bundle",
+    "verify": "node scripts/verify-app.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

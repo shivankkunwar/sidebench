@@ -5,6 +5,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import type { AgentState, Room, SpaceId } from "./types";
 import { matchAppAction } from "./keymap";
+import { recordMetric } from "./metrics";
 
 export interface TerminalEvents {
   onAgentState: (sessionId: number, state: AgentState) => void;
@@ -171,9 +172,18 @@ function scanOutput(m: ManagedTerminal, chunk: Uint8Array) {
 async function attachPty(m: ManagedTerminal, startupCmd?: string) {
   m.attached = true;
   m.exited = false;
+  let sawFirstByte = false;
   const channel = new Channel<ArrayBuffer>();
   channel.onmessage = (buf) => {
     const bytes = new Uint8Array(buf);
+    if (!sawFirstByte && bytes.length > 0) {
+      sawFirstByte = true;
+      recordMetric("pty_first_byte", {
+        sessionId: m.id,
+        ms: Number(performance.now().toFixed(2)),
+        webgl: m.webgl !== null,
+      });
+    }
     m.term.write(bytes);
     scanOutput(m, bytes);
   };

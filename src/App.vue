@@ -8,6 +8,7 @@ import ReviewRoom from "./components/ReviewRoom.vue";
 import QuickOpen from "./components/QuickOpen.vue";
 import WorkspaceSearch from "./components/WorkspaceSearch.vue";
 import { matchAppAction } from "./lib/keymap";
+import { installErrorMetricHooks, recordMetric } from "./lib/metrics";
 import { configureTerminals, disposeRemovedTerminals } from "./lib/terminals";
 import type {
   AgentState,
@@ -119,6 +120,7 @@ function showToast(msg: string) {
 }
 
 async function refreshSpace(space: Space, includeFiles = false) {
+  const t0 = performance.now();
   try {
     const [status, commits, branches] = await Promise.all([
       invoke<RepoStatus>("git_status", { cwd: space.cwd }),
@@ -133,6 +135,14 @@ async function refreshSpace(space: Space, includeFiles = false) {
       const files = await invoke<string[]>("tree_files", { cwd: space.cwd }).catch(() => []);
       spaceFiles.value = { ...spaceFiles.value, [space.id]: files };
     }
+    recordMetric("git_refresh", {
+      spaceId: space.id,
+      isRepo: status.isRepo,
+      changed: status.files.length,
+      commits: commits.length,
+      files: spaceFiles.value[space.id]?.length ?? 0,
+      ms: Number((performance.now() - t0).toFixed(2)),
+    });
   } catch {
     // non-git or unreadable folder
   }
@@ -264,12 +274,22 @@ function onWindowFocus() {
 }
 
 onMounted(async () => {
+  installErrorMetricHooks();
   requestAnimationFrame(() => {
-    firstPaintMs.value = Number(performance.now().toFixed(2));
+    const ms = Number(performance.now().toFixed(2));
+    firstPaintMs.value = ms;
+    recordMetric("first_paint", { ms });
   });
 
   bootInfo.value = await invoke<BootInfo>("boot_info");
   layout.value = await invoke<LayoutState>("layout_state");
+  recordMetric("boot_ready", {
+    os: bootInfo.value.os,
+    arch: bootInfo.value.arch,
+    pid: bootInfo.value.pid,
+    spaces: layout.value.spaces.length,
+    ms: Number(performance.now().toFixed(2)),
+  });
 
   configureTerminals({
     isMac: bootInfo.value.os === "macos",

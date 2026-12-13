@@ -1,5 +1,8 @@
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use sidebench_core::document::{self, DocumentSnapshot, Eol, SaveOutcome};
@@ -33,6 +36,22 @@ fn boot_info() -> BootInfo {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         pid: std::process::id(),
+    }
+}
+
+/// Local-only observability sink: no-op unless SIDEBENCH_METRICS_FILE is set by scripts/verify-app.mjs.
+#[tauri::command]
+fn record_metric(event: String, payload: serde_json::Value) {
+    let Ok(path) = std::env::var("SIDEBENCH_METRICS_FILE") else {
+        return;
+    };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let line = serde_json::json!({ "tsMs": ts_ms, "event": event, "payload": payload });
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
     }
 }
 
@@ -316,6 +335,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             boot_info,
+            record_metric,
             layout_state,
             layout_apply,
             pty_attach,
