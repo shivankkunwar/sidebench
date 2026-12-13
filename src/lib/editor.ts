@@ -9,7 +9,7 @@ const oledTheme = EditorView.theme(
   {
     "&": {
       backgroundColor: "#111111",
-      color: "#ececec",
+      color: "#D4D4D4",
       height: "100%",
       fontSize: "12.5px",
       fontFamily: '"JetBrains Mono", "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace',
@@ -23,21 +23,29 @@ const oledTheme = EditorView.theme(
       caretColor: "#ffffff",
       padding: "8px 0",
     },
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeftColor: "#AEAFAD",
+    },
     ".cm-gutters": {
       backgroundColor: "#141414",
-      color: "#666666",
-      borderRight: "1px solid rgba(255,255,255,0.07)",
+      color: "#6E7681",
+      borderRight: "1px solid rgba(255, 255, 255, 0.07)",
       fontVariantNumeric: "tabular-nums",
     },
     ".cm-activeLine": {
-      backgroundColor: "rgba(255,255,255,0.035)",
+      backgroundColor: "rgba(255, 255, 255, 0.04)",
     },
     ".cm-activeLineGutter": {
-      backgroundColor: "rgba(255,255,255,0.05)",
-      color: "#bdbdbd",
+      backgroundColor: "rgba(255, 255, 255, 0.04)",
+      color: "#E1E4E8",
     },
-    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": {
-      backgroundColor: "rgba(255,255,255,0.16) !important",
+    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
+      backgroundColor: "rgba(38, 79, 120, 0.72) !important",
+    },
+    "&.cm-focused .cm-matchingBracket, .cm-matchingBracket": {
+      backgroundColor: "rgba(0, 122, 204, 0.25)",
+      outline: "1px solid rgba(136, 136, 136, 0.45)",
+      borderRadius: "2px",
     },
     ".cm-mergeView": {
       height: "100%",
@@ -50,24 +58,24 @@ const oledTheme = EditorView.theme(
       overflow: "hidden",
     },
     ".cm-changedLine": {
-      backgroundColor: "rgba(126, 198, 153, 0.13)",
+      backgroundColor: "rgba(46, 160, 67, 0.16)",
     },
     ".cm-merge-a .cm-changedLine": {
-      backgroundColor: "rgba(224, 108, 117, 0.14)",
+      backgroundColor: "rgba(248, 81, 73, 0.16)",
     },
     ".cm-changedText": {
-      backgroundColor: "rgba(126, 198, 153, 0.28)",
+      backgroundColor: "rgba(46, 160, 67, 0.34)",
     },
     ".cm-merge-a .cm-changedText": {
-      backgroundColor: "rgba(224, 108, 117, 0.28)",
+      backgroundColor: "rgba(248, 81, 73, 0.34)",
     },
     ".cm-deletedChunk": {
-      backgroundColor: "rgba(224, 108, 117, 0.10)",
+      backgroundColor: "rgba(248, 81, 73, 0.12)",
     },
     ".cm-merge-revert button": {
       backgroundColor: "#1f1f1f",
-      color: "#d4d4d4",
-      border: "1px solid rgba(255,255,255,0.14)",
+      color: "#D4D4D4",
+      border: "1px solid rgba(255, 255, 255, 0.14)",
       borderRadius: "4px",
       cursor: "pointer",
     },
@@ -76,14 +84,50 @@ const oledTheme = EditorView.theme(
 );
 
 const oledHighlight = HighlightStyle.define([
-  { tag: [tags.keyword, tags.operatorKeyword, tags.modifier], color: "#d4d4d4", fontWeight: "600" },
-  { tag: [tags.string, tags.special(tags.string)], color: "#a9d9b7" },
-  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: "#e5c589" },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#6a6a6a", fontStyle: "italic" },
-  { tag: [tags.function(tags.variableName), tags.labelName], color: "#f3f3f3" },
-  { tag: [tags.typeName, tags.className, tags.tagName], color: "#9dc0f5" },
-  { tag: [tags.attributeName, tags.propertyName], color: "#c8c8c8" },
-  { tag: [tags.punctuation, tags.bracket], color: "#888888" },
+  { tag: [tags.controlKeyword, tags.moduleKeyword], color: "#C586C0" },
+  {
+    tag: [
+      tags.keyword,
+      tags.definitionKeyword,
+      tags.operatorKeyword,
+      tags.modifier,
+      tags.self,
+      tags.bool,
+      tags.null,
+      tags.atom,
+    ],
+    color: "#569CD6",
+  },
+  {
+    tag: [tags.string, tags.special(tags.string), tags.docString, tags.character, tags.attributeValue],
+    color: "#CE9178",
+  },
+  { tag: [tags.number, tags.integer, tags.float, tags.unit], color: "#B5CEA8" },
+  { tag: tags.regexp, color: "#D16969" },
+  { tag: tags.escape, color: "#D7BA7D" },
+  {
+    tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment],
+    color: "#6A9955",
+    fontStyle: "italic",
+  },
+  {
+    tag: [
+      tags.function(tags.variableName),
+      tags.function(tags.definition(tags.variableName)),
+      tags.function(tags.propertyName),
+      tags.labelName,
+    ],
+    color: "#DCDCAA",
+  },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: "#4EC9B0" },
+  { tag: tags.tagName, color: "#569CD6" },
+  { tag: [tags.variableName, tags.propertyName, tags.attributeName], color: "#9CDCFE" },
+  { tag: [tags.definition(tags.variableName), tags.constant(tags.variableName)], color: "#4FC1FF" },
+  { tag: [tags.operator, tags.punctuation, tags.separator, tags.bracket], color: "#D4D4D4" },
+  { tag: [tags.angleBracket, tags.meta], color: "#808080" },
+  { tag: tags.heading, color: "#569CD6", fontWeight: "600" },
+  { tag: tags.link, color: "#3794FF", textDecoration: "underline" },
+  { tag: tags.invalid, color: "#F44747" },
 ]);
 
 export interface ActiveEditorHandle {

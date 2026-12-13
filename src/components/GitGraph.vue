@@ -18,13 +18,14 @@ const emit = defineEmits<{
 
 const ROW_HEIGHT = 24;
 const scrollTop = ref(0);
-const viewHeight = ref(260);
+const viewHeight = ref(240);
 const listRef = ref<HTMLElement | null>(null);
 const branchMenuOpen = ref(false);
 const newBranchName = ref("");
 let resizeObserver: ResizeObserver | null = null;
 
-const LANE_COLORS = ["#ececec", "#7ec699", "#e5c07b", "#7aa2f7", "#e06c75"];
+// VS Code Git Graph lane palette (Dark Modern)
+const LANE_COLORS = ["#3794ff", "#73c991", "#e2c08d", "#c586c0", "#f14c4c"];
 
 const maxLane = computed(() => {
   let max = 0;
@@ -41,10 +42,10 @@ const svgWidth = computed(() => Math.max(44, 16 + (maxLane.value + 1) * 10));
 
 onMounted(() => {
   if (!listRef.value) return;
-  viewHeight.value = listRef.value.clientHeight || 260;
+  viewHeight.value = listRef.value.clientHeight || 240;
   resizeObserver = new ResizeObserver(() => {
     if (listRef.value) {
-      viewHeight.value = listRef.value.clientHeight || 260;
+      viewHeight.value = listRef.value.clientHeight || 240;
     }
   });
   resizeObserver.observe(listRef.value);
@@ -69,11 +70,16 @@ const visibleWindow = computed(() => {
 function onScroll() {
   if (!listRef.value) return;
   scrollTop.value = listRef.value.scrollTop;
-  viewHeight.value = listRef.value.clientHeight || 260;
+  viewHeight.value = listRef.value.clientHeight || 240;
 }
 
 function laneColor(lane: number) {
   return LANE_COLORS[lane % LANE_COLORS.length];
+}
+
+// HEAD / main / master pills get the VS Code blue tint; other refs stay neutral.
+function isPrimaryRef(ref: string) {
+  return /(^|\s|\/)(HEAD|main|master)\b/.test(ref);
 }
 
 function createBranch() {
@@ -87,6 +93,15 @@ function createBranch() {
 
 <template>
   <section class="graph-wrap">
+    <div class="graph-title-bar">
+      <span class="graph-title">Graph</span>
+      <div class="sync-btns">
+        <button class="sync-btn" :disabled="busy" title="git fetch" @click="emit('sync', 'fetch')">Fetch</button>
+        <button class="sync-btn" :disabled="busy" title="git pull --ff-only" @click="emit('sync', 'pull')">Pull</button>
+        <button class="sync-btn" :disabled="busy" title="git push" @click="emit('sync', 'push')">Push</button>
+      </div>
+    </div>
+
     <div class="graph-head">
       <button class="branch-btn mono" @click="branchMenuOpen = !branchMenuOpen">
         <span>{{ currentBranch || "no repo" }}</span>
@@ -95,21 +110,16 @@ function createBranch() {
           <template v-if="behind">↓{{ behind }}</template>
         </span>
       </button>
-
-      <div class="sync-btns">
-        <button class="sync-btn" :disabled="busy" title="git fetch" @click="emit('sync', 'fetch')">Fetch</button>
-        <button class="sync-btn" :disabled="busy" title="git pull --ff-only" @click="emit('sync', 'pull')">Pull</button>
-        <button class="sync-btn" :disabled="busy" title="git push" @click="emit('sync', 'push')">Push</button>
-      </div>
     </div>
 
-    <div v-if="branchMenuOpen" class="branch-pop">
+    <div v-if="branchMenuOpen" class="branch-pop pop-enter">
       <div class="new-branch-row">
         <input
           v-model="newBranchName"
           class="branch-input mono"
           placeholder="new-branch-name"
           @keydown.enter="createBranch"
+          @keydown.escape="branchMenuOpen = false"
         />
         <button class="sync-btn" @click="createBranch">+</button>
       </div>
@@ -164,16 +174,22 @@ function createBranch() {
                 stroke-opacity="0.55"
               />
               <circle
+                class="lane-dot"
                 :cx="8 + c.lane * 10"
                 cy="12"
                 r="3.2"
                 :fill="laneColor(c.lane)"
-                stroke="#141414"
                 stroke-width="1.2"
               />
             </svg>
             <span class="subj">{{ c.subject }}</span>
-            <span v-if="c.refs.length" class="ref-tag mono">{{ c.refs[0] }}</span>
+            <span
+              v-if="c.refs.length"
+              class="ref-tag mono"
+              :data-primary="isPrimaryRef(c.refs[0])"
+              :title="c.refs.join(', ')"
+            >{{ c.refs[0] }}</span>
+            <span class="meta mono">{{ c.shortHash }} · {{ c.relativeTime }}</span>
           </div>
         </div>
       </div>
@@ -183,19 +199,34 @@ function createBranch() {
 
 <style scoped>
 .graph-wrap {
-  flex: 1 1 48%;
+  height: 100%;
   min-height: 0;
-  border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   position: relative;
 }
 
-.graph-head {
+.graph-title-bar {
+  height: 24px;
+  flex: 0 0 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.graph-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-secondary);
+}
+
+.graph-head {
+  display: flex;
+  align-items: center;
   padding: 5px 8px;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -208,17 +239,29 @@ function createBranch() {
   background: var(--bg-elevated);
   color: var(--ink-primary);
   border-radius: 4px;
-  padding: 2px 6px;
+  padding: 2px 7px;
   font-size: 10.5px;
   cursor: pointer;
-  max-width: 118px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: transform var(--dur-press) var(--ease-out-quad), background-color 120ms ease;
+}
+
+.branch-btn:active {
+  transform: scale(0.97);
+}
+
+.branch-btn:focus-visible,
+.sync-btn:focus-visible,
+.branch-item:focus-visible {
+  outline: 1px solid var(--vscode-focus);
+  outline-offset: -1px;
 }
 
 .ab {
-  color: var(--status-port);
+  color: var(--vscode-focus);
 }
 
 .sync-btns {
@@ -227,40 +270,65 @@ function createBranch() {
 }
 
 .sync-btn {
-  height: 20px;
-  padding: 0 6px;
+  height: 18px;
+  padding: 0 5px;
   border-radius: 4px;
   border: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--ink-secondary);
   font-size: 10px;
   cursor: pointer;
-  transition: transform 140ms var(--ease-out);
+  transition: transform var(--dur-press) var(--ease-out-quad), background-color 120ms ease, color 120ms ease;
 }
 
-.sync-btn:hover:not(:disabled) {
-  background: var(--bg-elevated);
-  color: var(--ink-primary);
+@media (hover: hover) and (pointer: fine) {
+  .sync-btn:hover:not(:disabled) {
+    background: var(--bg-elevated);
+    color: var(--ink-primary);
+  }
 }
 
 .sync-btn:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(0.97);
 }
 
 .branch-pop {
   position: absolute;
-  top: 32px;
+  top: 56px;
   left: 8px;
   right: 8px;
-  z-index: 10;
+  z-index: 15;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  transform-origin: top left;
+  animation: pop-in 160ms var(--ease-out-expo);
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .branch-pop {
+    animation: pop-fade 120ms ease;
+  }
+  @keyframes pop-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
 }
 
 .new-branch-row {
@@ -278,6 +346,11 @@ function createBranch() {
   color: var(--ink-primary);
   font-size: 11px;
   outline: none;
+}
+
+.branch-input:focus {
+  border-color: var(--vscode-focus);
+  box-shadow: 0 0 0 1px var(--vscode-focus);
 }
 
 .branch-list {
@@ -299,10 +372,16 @@ function createBranch() {
   cursor: pointer;
 }
 
-.branch-item:hover,
+@media (hover: hover) and (pointer: fine) {
+  .branch-item:hover {
+    background: var(--bg-hover);
+    color: var(--ink-primary);
+  }
+}
+
 .branch-item[data-current="true"] {
-  background: var(--bg-hover);
-  color: var(--ink-primary);
+  background: var(--vscode-selection);
+  color: #ffffff;
 }
 
 .graph-scroll {
@@ -310,18 +389,19 @@ function createBranch() {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 2px 6px;
+  container-type: inline-size;
 }
 
 .commit-row {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   font-size: 11px;
-  color: var(--ink-secondary);
+  color: var(--vscode-fg);
 }
 
-.lane-svg {
-  flex: 0 0 44px;
+.lane-dot {
+  stroke: var(--bg-rail);
 }
 
 .subj {
@@ -332,15 +412,36 @@ function createBranch() {
 }
 
 .ref-tag {
+  flex-shrink: 0;
   font-size: 9.5px;
-  padding: 0 4px;
+  line-height: 14px;
+  padding: 0 5px;
   border-radius: 3px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
-  color: var(--ink-primary);
-  max-width: 72px;
+  color: var(--vscode-fg);
+  max-width: 96px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ref-tag[data-primary="true"] {
+  background: rgba(0, 122, 204, 0.18);
+  border-color: rgba(0, 122, 204, 0.6);
+  color: #ffffff;
+}
+
+.meta {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--vscode-fg-muted);
+  opacity: 0.75;
+}
+
+@container (max-width: 260px) {
+  .meta {
+    display: none;
+  }
 }
 </style>

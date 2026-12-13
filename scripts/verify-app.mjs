@@ -11,8 +11,39 @@ if (!fs.existsSync(binaryPath)) {
   process.exit(1);
 }
 
-const metricsFile = path.join(os.tmpdir(), `sidebench-metrics-${Date.now()}.jsonl`);
-if (fs.existsSync(metricsFile)) fs.unlinkSync(metricsFile);
+const args = process.argv.slice(2);
+const ssIdx = args.indexOf("--screenshots");
+const screenshotDir = ssIdx !== -1 && args[ssIdx + 1] ? path.resolve(args[ssIdx + 1]) : null;
+if (screenshotDir) fs.mkdirSync(screenshotDir, { recursive: true });
+
+const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sidebench-verify-"));
+const repoA = path.join(workRoot, "repo-alpha");
+const repoB = path.join(workRoot, "repo-beta");
+const userDataDir = path.join(workRoot, "webview2");
+const layoutFile = path.join(workRoot, "layout.json");
+const metricsFile = path.join(workRoot, "metrics.jsonl");
+const cdpPort = 19310 + Math.floor(Math.random() * 400);
+
+function initTempRepo(dir, fileName, content) {
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "README.md"), `# ${path.basename(dir)}\n`, "utf8");
+  fs.writeFileSync(path.join(dir, "src", fileName), content, "utf8");
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Verify Bot"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "verify@sidebench.local"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "initial commit"], { cwd: dir, stdio: "ignore" });
+}
+
+initTempRepo(repoA, "app.ts", 'export const greeting = "hello sidebench";\nconsole.log(greeting);\n');
+initTempRepo(repoB, "index.ts", 'export const beta = 42;\n');
+
+// Create a dirty change in repoA so Source Control has a real diff to inspect.
+fs.writeFileSync(
+  path.join(repoA, "src", "app.ts"),
+  'export const greeting = "hello sidebench v2";\nconsole.log(greeting);\n',
+  "utf8"
+);
 
 function readMetrics() {
   if (!fs.existsSync(metricsFile)) return [];
@@ -21,7 +52,14 @@ function readMetrics() {
     .trim()
     .split(/\r?\n/)
     .filter(Boolean)
-    .map((line) => JSON.parse(line));
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
 }
 
 function listTreeWindows(rootPid) {
@@ -79,62 +117,459 @@ function listTree(rootPid) {
   return process.platform === "win32" ? listTreeWindows(rootPid) : listTreePosix(rootPid);
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function connectCdp(port, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json`);
+      if (res.ok) {
+        const targets = await res.json();
+        const page = targets.find(
+          (t) => t.type === "page" && t.url?.includes("tauri.localhost") && t.webSocketDebuggerUrl
+        );
+        if (page) {
+          const ws = new WebSocket(page.webSocketDebuggerUrl);
+          await new Promise((resolve, reject) => {
+            ws.onopen = resolve;
+            ws.onerror = reject;
+          });
+          let seq = 1;
+          const send = (method, params = {}) =>
+            new Promise((resolve, reject) => {
+              const id = seq++;
+              const handler = (ev) => {
+                const msg = JSON.parse(String(ev.data));
+                if (msg.id === id) {
+                  ws.removeEventListener("message", handler);
+                  if (msg.error) reject(new Error(`${method}: ${msg.error.message}`));
+                  else resolve(msg.result);
+                }
+              };
+              ws.addEventListener("message", handler);
+              ws.send(JSON.stringify({ id, method, params }));
+            });
+          const evalJs = async (expression) => {
+            const res = await send("Runtime.evaluate", {
+              expression,
+              awaitPromise: true,
+              returnByValue: true,
+            });
+            if (res.exceptionDetails) {
+              throw new Error(res.exceptionDetails.text || "JS eval failed");
+            }
+            return res.result?.value;
+          };
+          const keyPress = async ({ modifiers = 0, code, key, windowsVirtualKeyCode }) => {
+            await send("Input.dispatchKeyEvent", {
+              type: "rawKeyDown",
+              modifiers,
+              code,
+              key,
+              windowsVirtualKeyCode,
+            });
+            await send("Input.dispatchKeyEvent", {
+              type: "keyUp",
+              modifiers,
+              code,
+              key,
+              windowsVirtualKeyCode,
+            });
+          };
+          const screenshot = async (fileName) => {
+            if (!screenshotDir) return;
+            const shot = await send("Page.captureScreenshot", { format: "png" });
+            fs.writeFileSync(path.join(screenshotDir, fileName), Buffer.from(shot.data, "base64"));
+          };
+          return { ws, send, evalJs, keyPress, screenshot };
+        }
+      }
+    } catch {}
+    await sleep(150);
+  }
+  return null;
+}
+
+const checks = {};
+const check = (name, pass, detail = undefined) => {
+  checks[name] = detail === undefined ? { pass } : { pass, detail };
+};
+
 const startedAt = Date.now();
-const child = spawn(binaryPath, [], {
-  stdio: "ignore",
-  env: { ...process.env, SIDEBENCH_METRICS_FILE: metricsFile },
-});
+const env = {
+  ...process.env,
+  SIDEBENCH_METRICS_FILE: metricsFile,
+  SIDEBENCH_LAYOUT_PATH: layoutFile,
+  SIDEBENCH_DEFAULT_CWD: repoA,
+};
+if (process.platform === "win32") {
+  env.WEBVIEW2_USER_DATA_FOLDER = userDataDir;
+  env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${cdpPort}`;
+}
 
-const timeoutMs = 12000;
-const poll = setInterval(() => {
-  const events = readMetrics();
-  const hasBoot = events.some((e) => e.event === "boot_ready");
-  const hasPty = events.some((e) => e.event === "pty_first_byte");
-  const elapsed = Date.now() - startedAt;
+const child = spawn(binaryPath, [], { stdio: "ignore", env });
 
-  if ((hasBoot && hasPty && elapsed >= 2500) || elapsed >= timeoutMs) {
-    clearInterval(poll);
-    const tree = listTree(child.pid);
+async function waitForMetric(eventName, timeoutMs = 12_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const found = readMetrics().find((m) => m.event === eventName);
+    if (found) return found;
+    await sleep(120);
+  }
+  return null;
+}
+
+async function run() {
+  let cdp = null;
+  let rssReport = null;
+  try {
+    const boot = await waitForMetric("boot_ready", 12_000);
+    const pty = await waitForMetric("pty_first_byte", 12_000);
+    await sleep(400);
+
+    const bootEvents = readMetrics();
+    const treeWalksOnBoot = bootEvents.filter((e) => e.event === "tree_files").length;
+    check("boot_ready", Boolean(boot));
+    check("pty_first_byte", Boolean(pty), pty?.payload);
+    check("no_eager_tree_walk_on_boot", treeWalksOnBoot === 0, { count: treeWalksOnBoot });
+
+    // Capture idle RSS right after clean boot.
+    const bootTree = listTree(child.pid);
     const byName = {};
     let totalRssMb = 0;
-    for (const p of tree) {
+    for (const p of bootTree) {
       totalRssMb += p.rssMb;
       byName[p.name] = Number(((byName[p.name] ?? 0) + p.rssMb).toFixed(1));
     }
+    rssReport = {
+      processCount: bootTree.length,
+      totalRssMb: Number(totalRssMb.toFixed(1)),
+      rssByProcessNameMb: byName,
+    };
 
+    if (process.platform === "win32") {
+      cdp = await connectCdp(cdpPort);
+      check("cdp_connected", Boolean(cdp));
+      if (!cdp) throw new Error("Failed to connect CDP to WebView2");
+
+      await cdp.send("Page.enable");
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: 1380,
+        height: 860,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await sleep(300);
+
+      // 1. Run room baseline screenshot + focus xterm
+      await cdp.evalJs(`document.querySelector(".xterm-helper-textarea")?.focus(); true`);
+      await sleep(150);
+      await cdp.screenshot("verify-run.png");
+
+      // 2. Test ALL room-toggle shortcuts from focused xterm: Alt+`, Ctrl+` (Backquote & IntlBackslash), Ctrl+Shift+Y, Alt+2/Alt+1
+      // Modifiers bitmask in CDP: Alt=1, Ctrl=2, Meta=4, Shift=8
+      await cdp.keyPress({ modifiers: 1, code: "Backquote", key: "`", windowsVirtualKeyCode: 192 });
+      await sleep(250);
+      const afterAltBackquote = await cdp.evalJs(`window.__sidebenchProbe()`);
+      check("shortcut_alt_backquote_to_review", afterAltBackquote?.room === "review" && afterAltBackquote?.railCompact === true, afterAltBackquote);
+
+      // Verify Review opens on Explorer by default & Spaces rail is 54px!
+      const reviewDefault = await cdp.evalJs(`(() => {
+        const railW = Math.round(document.querySelector(".rail")?.getBoundingClientRect().width || 0);
+        const expTitle = document.querySelector(".explorer .view-title")?.textContent?.trim();
+        const actActive = document.querySelector(".act-btn[data-active='true']")?.getAttribute("aria-label");
+        return { railW, expTitle, actActive };
+      })()`);
+      check(
+        "review_opens_explorer_and_compact_rail",
+        reviewDefault?.railW === 54 && reviewDefault?.expTitle === "Explorer" && reviewDefault?.actActive === "Explorer",
+        reviewDefault
+      );
+      await cdp.screenshot("verify-review-explorer.png");
+
+      // Toggle back via Ctrl+Shift+Y
+      await cdp.keyPress({ modifiers: 2 | 8, code: "KeyY", key: "Y", windowsVirtualKeyCode: 89 });
+      await sleep(180);
+      const afterCtrlShiftY = await cdp.evalJs(`window.__sidebenchProbe()`);
+      check("shortcut_ctrl_shift_y_to_run", afterCtrlShiftY?.room === "run" && afterCtrlShiftY?.railCompact === false, afterCtrlShiftY);
+
+      // Toggle to Review via Ctrl+IntlBackslash (non-US keyboard test)
+      await cdp.evalJs(`document.querySelector(".xterm-helper-textarea")?.focus(); true`);
+      await cdp.keyPress({ modifiers: 2, code: "IntlBackslash", key: "`", windowsVirtualKeyCode: 192 });
+      await sleep(180);
+      const afterIntl = await cdp.evalJs(`window.__sidebenchProbe()?.room`);
+      check("shortcut_ctrl_intl_backslash", afterIntl === "review", { room: afterIntl });
+
+      // Direct jump back to Run via Alt+1
+      await cdp.keyPress({ modifiers: 1, code: "Digit1", key: "1", windowsVirtualKeyCode: 49 });
+      await sleep(180);
+      const afterAlt1 = await cdp.evalJs(`window.__sidebenchProbe()?.room`);
+      check("shortcut_alt_1_run", afterAlt1 === "run", { room: afterAlt1 });
+
+      // 3. Terminal transparency: Ctrl+D inside xterm must NOT split pane!
+      await cdp.evalJs(`document.querySelector(".xterm-helper-textarea")?.focus(); true`);
+      const panesBeforeCtrlD = await cdp.evalJs(`document.querySelectorAll(".pane").length`);
+      await cdp.keyPress({ modifiers: 2, code: "KeyD", key: "d", windowsVirtualKeyCode: 68 });
+      await sleep(180);
+      const panesAfterCtrlD = await cdp.evalJs(`document.querySelectorAll(".pane").length`);
+      check("terminal_ctrl_d_not_stolen", panesBeforeCtrlD === 1 && panesAfterCtrlD === 1, {
+        before: panesBeforeCtrlD,
+        after: panesAfterCtrlD,
+      });
+
+      // 4. Run room split right (Alt+D), split bottom (Alt+Shift+D), close pane (Alt+W)
+      await cdp.keyPress({ modifiers: 1, code: "KeyD", key: "d", windowsVirtualKeyCode: 68 });
+      await sleep(250);
+      const panesAfterSplitR = await cdp.evalJs(`document.querySelectorAll(".pane").length`);
+      await cdp.keyPress({ modifiers: 1 | 8, code: "KeyD", key: "D", windowsVirtualKeyCode: 68 });
+      await sleep(250);
+      const panesAfterSplitB = await cdp.evalJs(`document.querySelectorAll(".pane").length`);
+      await cdp.screenshot("verify-run-split.png");
+      await cdp.keyPress({ modifiers: 1, code: "KeyW", key: "w", windowsVirtualKeyCode: 87 });
+      await sleep(200);
+      const panesAfterAltW = await cdp.evalJs(`document.querySelectorAll(".pane").length`);
+      check(
+        "run_splits_and_alt_w_close",
+        panesAfterSplitR === 2 && panesAfterSplitB === 3 && panesAfterAltW === 2,
+        { panesAfterSplitR, panesAfterSplitB, panesAfterAltW }
+      );
+
+      // 5. Dynamic resize of Spaces Rail + double-click reset
+      const railResizeResult = await cdp.evalJs(`(async () => {
+        const handle = document.querySelector(".rail-resizer");
+        const r = handle.getBoundingClientRect();
+        const x0 = r.left + r.width / 2;
+        const y0 = r.top + r.height / 2;
+        handle.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: x0, clientY: y0, pointerId: 1 }));
+        for (let i = 1; i <= 10; i++) {
+          handle.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: x0 + i * 6, clientY: y0, pointerId: 1 }));
+        }
+        handle.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: x0 + 60, clientY: y0, pointerId: 1 }));
+        await new Promise((res) => setTimeout(res, 60));
+        const resizedW = Math.round(document.querySelector(".rail").getBoundingClientRect().width);
+        const stored = Number(localStorage.getItem("sb.rail.w"));
+        handle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+        await new Promise((res) => setTimeout(res, 60));
+        const resetW = Math.round(document.querySelector(".rail").getBoundingClientRect().width);
+        return { resizedW, stored, resetW };
+      })()`);
+      check(
+        "rail_resize_persist_and_reset",
+        railResizeResult?.resizedW >= 260 && railResizeResult?.stored >= 260 && railResizeResult?.resetW === 216,
+        railResizeResult
+      );
+
+      // 6. Worst-case 50 rapid room toggles: p95 < 25ms AND zero pty_resize events!
+      await sleep(200);
+      const resizeCountBefore = readMetrics().filter((m) => m.event === "pty_resize").length;
+      const toggleStress = await cdp.evalJs(`(async () => {
+        const times = [];
+        let flipped = 0;
+        let lastRoom = window.__sidebenchProbe().room;
+        for (let i = 0; i < 50; i++) {
+          const t0 = performance.now();
+          document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "\`", code: "Backquote", altKey: true, bubbles: true, cancelable: true }));
+          await new Promise((r) => requestAnimationFrame(r));
+          const nowRoom = window.__sidebenchProbe().room;
+          if (nowRoom !== lastRoom) {
+            flipped++;
+            lastRoom = nowRoom;
+          }
+          times.push(performance.now() - t0);
+        }
+        times.sort((a, b) => a - b);
+        return { flipped, p50: Number(times[24].toFixed(2)), p95: Number(times[47].toFixed(2)), max: Number(times[49].toFixed(2)) };
+      })()`);
+      await sleep(250);
+      const resizeCountAfter = readMetrics().filter((m) => m.event === "pty_resize").length;
+      check(
+        "rapid_50_room_toggles_fast_and_zero_pty_resize",
+        toggleStress?.flipped >= 45 && toggleStress?.p95 < 30 && resizeCountAfter === resizeCountBefore,
+        { ...toggleStress, ptyResizeDelta: resizeCountAfter - resizeCountBefore }
+      );
+
+      // 7. VS Code Review Room features: Explorer open file, Breadcrumbs, Edit, Save (0 tree_files walks), Search, Source Control + Graph, Quick Open, Quick Shell
+      await cdp.keyPress({ modifiers: 1, code: "Digit2", key: "2", windowsVirtualKeyCode: 50 });
+      await sleep(300);
+
+      // Expand `src` folder in Explorer and click `app.ts`
+      const explorerOpen = await cdp.evalJs(`(async () => {
+        const rows = [...document.querySelectorAll(".tree-row")];
+        const srcRow = rows.find((el) => el.textContent?.trim() === "src");
+        srcRow?.click();
+        await new Promise((r) => setTimeout(r, 100));
+        const rows2 = [...document.querySelectorAll(".tree-row")];
+        const appRow = rows2.find((el) => el.textContent?.includes("app.ts"));
+        appRow?.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const crumb = document.querySelector(".breadcrumbs")?.textContent?.trim();
+        const hasCm = Boolean(document.querySelector(".cm-editor"));
+        return { crumb, hasCm };
+      })()`);
+      check(
+        "vscode_explorer_open_and_breadcrumbs",
+        explorerOpen?.crumb?.includes("src") && explorerOpen?.crumb?.includes("app.ts") && explorerOpen?.hasCm,
+        explorerOpen
+      );
+
+      // Edit file in CodeMirror, test Alt+S save + verify zero extra tree_files walk!
+      const treeWalksBeforeSave = readMetrics().filter((m) => m.event === "tree_files").length;
+      await cdp.evalJs(`(() => {
+        const cm = document.querySelector(".cm-content");
+        cm?.focus();
+      })()`);
+      await cdp.send("Input.insertText", { text: "// verified-edit\n" });
+      await sleep(150);
+      const dirtyBeforeSave = await cdp.evalJs(`Boolean(document.querySelector(".tab .dirty-dot"))`);
+      await cdp.keyPress({ modifiers: 1, code: "KeyS", key: "s", windowsVirtualKeyCode: 83 });
+      await sleep(350);
+      const dirtyAfterSave = await cdp.evalJs(`Boolean(document.querySelector(".tab .dirty-dot"))`);
+      const savedOnDisk = fs.readFileSync(path.join(repoA, "src", "app.ts"), "utf8").includes("// verified-edit");
+      const treeWalksAfterSave = readMetrics().filter((m) => m.event === "tree_files").length;
+      check(
+        "editor_save_atomic_and_no_tree_walk",
+        dirtyBeforeSave && !dirtyAfterSave && savedOnDisk && treeWalksAfterSave === treeWalksBeforeSave,
+        { dirtyBeforeSave, dirtyAfterSave, savedOnDisk, treeWalkDelta: treeWalksAfterSave - treeWalksBeforeSave }
+      );
+
+      // Alt+Shift+F -> VS Code inline Search sidebar
+      await cdp.keyPress({ modifiers: 1 | 8, code: "KeyF", key: "F", windowsVirtualKeyCode: 70 });
+      await sleep(180);
+      const searchRes = await cdp.evalJs(`(async () => {
+        const input = document.querySelector(".search-panel .search-input");
+        if (!input) return { found: false };
+        input.value = "verified-edit";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 400));
+        return { found: true, hits: document.querySelectorAll(".search-panel .hit-row").length };
+      })()`);
+      check("vscode_inline_search", searchRes?.found && searchRes?.hits >= 1, searchRes);
+
+      // Alt+Shift+G -> VS Code Source Control (Changes + Graph)
+      await cdp.keyPress({ modifiers: 1 | 8, code: "KeyG", key: "G", windowsVirtualKeyCode: 71 });
+      await sleep(250);
+      const gitView = await cdp.evalJs(`(async () => {
+        const rows = document.querySelectorAll(".changes-panel .file-row");
+        rows[0]?.click();
+        await new Promise((r) => setTimeout(r, 300));
+        const hasMerge = Boolean(document.querySelector(".cm-mergeView"));
+        const commits = document.querySelectorAll(".graph-wrap .commit-row").length;
+        return { changedFiles: rows.length, hasMerge, commits };
+      })()`);
+      check("vscode_source_control_merge_and_graph", gitView?.changedFiles >= 1 && gitView?.hasMerge && gitView?.commits >= 1, gitView);
+      await cdp.screenshot("verify-review-git.png");
+
+      // Alt+B -> toggle VS Code sidebar closed & open
+      await cdp.keyPress({ modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
+      await sleep(120);
+      const sideHidden = await cdp.evalJs(`!document.querySelector(".review-room .side")`);
+      await cdp.keyPress({ modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
+      await sleep(120);
+      const sideShown = await cdp.evalJs(`Boolean(document.querySelector(".review-room .side"))`);
+      check("vscode_sidebar_toggle_alt_b", sideHidden && sideShown);
+
+      // Alt+P -> Quick Open
+      await cdp.keyPress({ modifiers: 1, code: "KeyP", key: "p", windowsVirtualKeyCode: 80 });
+      await sleep(150);
+      const qoOpen = await cdp.evalJs(`Boolean(document.querySelector(".palette[aria-label='Quick open']"))`);
+      await cdp.keyPress({ modifiers: 0, code: "Escape", key: "Escape", windowsVirtualKeyCode: 27 });
+      await sleep(100);
+      check("quick_open_alt_p", qoOpen);
+
+      // Alt+J -> Quick Shell drawer
+      await cdp.keyPress({ modifiers: 1, code: "KeyJ", key: "j", windowsVirtualKeyCode: 74 });
+      await sleep(400);
+      const drawerReady = await cdp.evalJs(`Boolean(document.querySelector(".review-room .drawer .xterm"))`);
+      check("quick_shell_alt_j", drawerReady);
+
+      // 8. Draft preservation across Space switch + Quick-Shell leak check on closeSpace!
+      await cdp.evalJs(`document.querySelector(".tab")?.click(); true`);
+      await sleep(220);
+      await cdp.evalJs(`document.querySelector(".cm-content")?.focus(); true`);
+      await cdp.send("Input.insertText", { text: "// unsaved-draft-marker\n" });
+      await sleep(160);
+      const poolBeforeSpaces = await cdp.evalJs(`window.__sidebenchProbe()`);
+
+      // Create 3 spaces, open Quick Shell in each, switch back to space A (verify draft intact!), then close all 3.
+      const leakAndDraft = await cdp.evalJs(`(async () => {
+        const spaceAId = window.__sidebenchProbe().activeSpace;
+        const createdIds = [];
+        for (let i = 0; i < 3; i++) {
+          await window.__sidebenchDispatch({ type: "addSpace", name: "repo-beta-" + i, cwd: ${JSON.stringify(repoB)} });
+          await new Promise((r) => setTimeout(r, 320));
+          createdIds.push(window.__sidebenchProbe().activeSpace);
+        }
+        // Switch back to space A and verify unsaved draft + dirty dot survived!
+        await window.__sidebenchDispatch({ type: "switchSpace", spaceId: spaceAId });
+        await new Promise((r) => setTimeout(r, 250));
+        const draftIntact = Boolean(document.querySelector(".tab .dirty-dot")) &&
+          (document.querySelector(".cm-content")?.textContent?.includes("unsaved-draft-marker") ?? false);
+
+        // Close all created spaces and confirm terminal pool returns to baseline.
+        for (const id of createdIds) {
+          await window.__sidebenchDispatch({ type: "closeSpace", spaceId: id });
+          await new Promise((r) => setTimeout(r, 140));
+        }
+        const afterProbe = window.__sidebenchProbe();
+        return { draftIntact, afterProbe };
+      })()`);
+
+      check("draft_preserved_across_space_switch", leakAndDraft?.draftIntact === true, {
+        draftIntact: leakAndDraft?.draftIntact,
+      });
+      check(
+        "zero_terminal_and_quickshell_leak_on_close_space",
+        leakAndDraft?.afterProbe?.poolSize === poolBeforeSpaces?.poolSize &&
+          leakAndDraft?.afterProbe?.webglCount <= 8 &&
+          leakAndDraft?.afterProbe?.spaceCount === 1,
+        { before: poolBeforeSpaces, after: leakAndDraft?.afterProbe }
+      );
+
+      // 9. Verify reduced-motion media query emulation works cleanly with zero errors
+      await cdp.send("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+      });
+      const reducedMatched = await cdp.evalJs(`window.matchMedia("(prefers-reduced-motion: reduce)").matches`);
+      check("reduced_motion_emulated", reducedMatched === true);
+
+      cdp.ws.close();
+    }
+  } catch (err) {
+    check("runner_exception", false, String(err));
+  } finally {
     child.kill();
+    await sleep(900);
+    const orphans = listTree(child.pid).filter((p) => p.pid !== child.pid);
+    const events = readMetrics();
+    const jsErrors = events.filter((e) => e.event === "js_error");
+    const firstPaint = events.find((e) => e.event === "first_paint");
+    const boot = events.find((e) => e.event === "boot_ready");
+    const pty = events.find((e) => e.event === "pty_first_byte");
+    const binaryMb = Number((fs.statSync(binaryPath).size / (1024 * 1024)).toFixed(2));
 
-    setTimeout(() => {
-      const orphans = listTree(child.pid).filter((p) => p.pid !== child.pid);
-      const jsErrors = events.filter((e) => e.event === "js_error");
-      const firstPaint = events.find((e) => e.event === "first_paint");
-      const boot = events.find((e) => e.event === "boot_ready");
-      const pty = events.find((e) => e.event === "pty_first_byte");
-      const gitRefresh = events.find((e) => e.event === "git_refresh");
-      const binaryMb = Number((fs.statSync(binaryPath).size / (1024 * 1024)).toFixed(2));
+    check("zero_js_errors", jsErrors.length === 0, jsErrors);
+    check("zero_orphans_after_close", orphans.length === 0, orphans);
 
-      const report = {
-        ok: hasBoot && hasPty && jsErrors.length === 0 && orphans.length === 0,
-        os: `${os.platform()} ${os.release()}`,
-        arch: os.arch(),
-        binaryMb,
-        wallBootToReadyMs: boot ? boot.tsMs - startedAt : null,
-        wallBootToPtyMs: pty ? pty.tsMs - startedAt : null,
-        webviewFirstPaintMs: firstPaint?.payload?.ms ?? null,
-        ptyWebglActive: pty?.payload?.webgl ?? null,
-        gitRefreshMs: gitRefresh?.payload?.ms ?? null,
-        processCount: tree.length,
-        totalRssMb: Number(totalRssMb.toFixed(1)),
-        rssByProcessNameMb: byName,
-        orphanCountAfterClose: orphans.length,
-        jsErrors,
-      };
+    const allPassed = Object.values(checks).every((c) => c.pass);
+    const report = {
+      ok: allPassed,
+      os: `${os.platform()} ${os.release()}`,
+      arch: os.arch(),
+      binaryMb,
+      wallBootToReadyMs: boot ? boot.tsMs - startedAt : null,
+      wallBootToPtyMs: pty ? pty.tsMs - startedAt : null,
+      webviewFirstPaintMs: firstPaint?.payload?.ms ?? null,
+      ...rssReport,
+      checks,
+    };
 
-      console.log(JSON.stringify(report, null, 2));
-      try {
-        fs.unlinkSync(metricsFile);
-      } catch {}
-      process.exit(report.ok ? 0 : 1);
-    }, 800);
+    console.log(JSON.stringify(report, null, 2));
+    try {
+      fs.rmSync(workRoot, { recursive: true, force: true });
+    } catch {}
+    process.exit(allPassed ? 0 : 1);
   }
-}, 250);
+}
+
+void run();

@@ -1,12 +1,16 @@
 /* Pure OLED Monochrome + High-Contrast Ink (OKLCH) */
 :root {
+  color-scheme: dark;
   --bg-canvas: oklch(9% 0 0);
-  --bg-rail: oklch(12% 0 0);
-  --bg-elevated: oklch(16% 0 0);
-  --bg-hover: oklch(20% 0 0);
+  --bg-rail: oklch(11.5% 0 0);
+  --bg-activity: oklch(10% 0 0);
+  --bg-elevated: oklch(15.5% 0 0);
+  --bg-hover: oklch(19.5% 0 0);
+  --bg-selected: oklch(22% 0 0);
 
   --border-subtle: oklch(100% 0 0 / 0.08);
   --border-strong: oklch(100% 0 0 / 0.16);
+  --accent-bar: oklch(95% 0 0 / 0.85);
 
   --ink-primary: oklch(95% 0 0);
   --ink-secondary: oklch(72% 0 0);
@@ -16,16 +20,38 @@
   --status-working: oklch(74% 0.15 152);
   --status-waiting: oklch(80% 0.15 78);
   --status-port: oklch(76% 0.12 230);
+  --status-danger: oklch(68% 0.17 22);
 
   --diff-add-bg: oklch(56% 0.14 152 / 0.15);
   --diff-del-bg: oklch(58% 0.17 22 / 0.15);
 
+  /* VS Code Dark Modern accents (ink + accent only; surfaces stay OLED black) */
+  --vscode-accent: #007acc;
+  --vscode-accent-hover: #1f8ad2;
+  --vscode-focus: #3794ff;
+  --vscode-fg: #e0e0e0;
+  --vscode-fg-muted: #8b949e;
+  --vscode-selection: rgba(0, 122, 204, 0.22);
+  --vscode-git-modified: #e2c08d;
+  --vscode-git-untracked: #73c991;
+  --vscode-git-deleted: #f14c4c;
+  --vscode-git-staged: #73c991;
+  --vscode-graph-purple: #c586c0;
+  --vscode-match-bg: rgba(234, 92, 0, 0.36);
+  --vscode-match-border: rgba(234, 92, 0, 0.65);
+
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --dur-close: 150ms;
-  --dur-open: 220ms;
+  /* Emil Kowalski / animations.dev easing curves */
+  --ease-out-expo: cubic-bezier(0.19, 1, 0.22, 1);
+  --ease-out-quad: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  --ease-in-out-cubic: cubic-bezier(0.645, 0.045, 0.355, 1);
+  --ease-drawer: cubic-bezier(0.25, 1, 0.5, 1);
+
+  --dur-press: 140ms;
+  --dur-ui: 180ms;
+  --dur-drawer: 220ms;
 }
 
 * {
@@ -48,17 +74,109 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+/* Lock cursor and pause transitions during 1:1 pointer resize (gesture-ui track phase) */
+html[data-resizing="row"],
+html[data-resizing="row"] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+html[data-resizing="column"],
+html[data-resizing="column"] * {
+  cursor: row-resize !important;
+  user-select: none !important;
+}
+
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "zero" 1, "calt" 1;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
+/* Reusable subtle resize handle with enlarged invisible hit area */
+.resize-handle {
+  position: relative;
+  flex: 0 0 1px;
+  background: var(--border-subtle);
+  z-index: 6;
+  transition: background-color 140ms ease;
+}
+
+.resize-handle::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+.resize-handle[data-axis="row"] {
+  cursor: col-resize;
+}
+
+.resize-handle[data-axis="column"] {
+  cursor: row-resize;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .resize-handle:hover,
+  .resize-handle[data-dragging="true"] {
+    background: var(--accent-bar);
   }
+}
+
+/* Two-variant reduced motion: keep opacity/color meaning, remove positional movement */
+@media (prefers-reduced-motion: reduce) {
+  .pop-enter,
+  .toast-enter {
+    transform: none !important;
+  }
+}
+
+/* Apple-style whisper-thin OLED scrollbars (do NOT set scrollbar-width or Chromium ignores ::-webkit-scrollbar) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+  background: transparent;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: oklch(100% 0 0 / 0.12);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: oklch(100% 0 0 / 0.28);
+}
+
+::-webkit-scrollbar-thumb:active {
+  background-color: oklch(100% 0 0 / 0.42);
+}
+
+/* Keep xterm viewport scrollbar completely invisible until hovered */
+.xterm-viewport {
+  background-color: transparent !important;
+}
+
+.xterm-viewport::-webkit-scrollbar-thumb {
+  background-color: transparent;
+}
+
+.xterm:hover .xterm-viewport::-webkit-scrollbar-thumb {
+  background-color: oklch(100% 0 0 / 0.16);
+}
+
+.xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background-color: oklch(100% 0 0 / 0.34);
 }
