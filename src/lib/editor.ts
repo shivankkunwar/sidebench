@@ -54,16 +54,6 @@ const oledTheme = EditorView.theme(
       outline: "1px solid rgba(136, 136, 136, 0.45)",
       borderRadius: "2px",
     },
-    ".cm-mergeView": {
-      height: "100%",
-    },
-    ".cm-mergeViewEditors": {
-      height: "100%",
-    },
-    ".cm-mergeViewEditor": {
-      height: "100%",
-      overflow: "hidden",
-    },
     // VS Code Dark Modern diff colors: line tint + stronger tint on the exact changed text.
     "&.cm-merge-a .cm-changedLine, .cm-deletedChunk": {
       backgroundColor: "rgba(255, 0, 0, 0.2)",

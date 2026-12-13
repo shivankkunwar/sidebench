@@ -1214,6 +1214,13 @@ onUnmounted(() => {
   height: 100%;
 }
 
+/* CodeMirror mounts these outside Vue's scope. The side-by-side diff scrolls on
+   .cm-mergeView itself, so it needs a bounded height or the file is clipped. */
+.cm-slot :deep(> .cm-mergeView),
+.cm-slot :deep(> .cm-editor) {
+  height: 100%;
+}
+
 .empty-editor {
   height: 100%;
   display: flex;

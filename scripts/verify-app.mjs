@@ -47,6 +47,15 @@ execFileSync("git", ["add", "."], { cwd: repoA, stdio: "ignore" });
 execFileSync("git", ["commit", "-m", "update readme notes"], { cwd: repoA, stdio: "ignore" });
 execFileSync("git", ["merge", "--no-ff", "feat/ui", "-m", "merge feat/ui into main"], { cwd: repoA, stdio: "ignore" });
 
+// A long file with changes near the top and bottom: diffs must scroll the whole file.
+const longLines = Array.from({ length: 300 }, (_, i) => `export const line${i + 1} = ${i + 1};`);
+fs.writeFileSync(path.join(repoA, "src", "long.ts"), longLines.join("\n") + "\n", "utf8");
+execFileSync("git", ["add", "."], { cwd: repoA, stdio: "ignore" });
+execFileSync("git", ["commit", "-m", "add long file"], { cwd: repoA, stdio: "ignore" });
+longLines[4] = "export const line5 = 'changed near top';";
+longLines[289] = "export const line290 = 'changed near bottom';";
+fs.writeFileSync(path.join(repoA, "src", "long.ts"), longLines.join("\n") + "\n", "utf8");
+
 initTempRepo(repoB, "index.ts", 'export const beta = 42;\n');
 
 // Create a dirty change in repoA so Source Control has a real diff to inspect.
@@ -513,6 +522,76 @@ async function run() {
         diffTools
       );
       await cdp.screenshot("verify-review-diff.png");
+
+      // Real mouse-wheel scrolling over a 300-line diff in split, inline, and plain file views.
+      const wheelOverEditor = async () => {
+        const box = await cdp.evalJs(`(() => {
+          const r = document.querySelector(".editor-host").getBoundingClientRect();
+          return { x: r.left + r.width * 0.75, y: r.top + r.height / 2 };
+        })()`);
+        for (let i = 0; i < 6; i++) {
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: box.x, y: box.y, deltaX: 0, deltaY: 900 });
+          await sleep(40);
+        }
+        await sleep(250);
+        return cdp.evalJs(`(() => {
+          const sc = document.querySelector(".editor-host .cm-mergeView") ?? document.querySelector(".editor-host .cm-scroller");
+          const host = document.querySelector(".editor-host").getBoundingClientRect();
+          const lines = [...document.querySelectorAll(".editor-host .cm-lineNumbers .cm-gutterElement")]
+            .filter((e) => {
+              const r = e.getBoundingClientRect();
+              return r.height > 0 && r.top >= host.top && r.bottom <= host.bottom && getComputedStyle(e).visibility !== "hidden";
+            })
+            .map((e) => Number(e.textContent))
+            .filter(Boolean);
+          return { scrollTop: Math.round(sc.scrollTop), maxLine: Math.max(0, ...lines), clipped: sc.scrollHeight > sc.clientHeight + 2 && sc.scrollTop === 0 };
+        })()`);
+      };
+      const openLong = async (mode) => {
+        await cdp.evalJs(`(async () => {
+          const row = [...document.querySelectorAll(".scm .row")].find((r) => r.textContent.includes("long.ts"));
+          row?.click();
+          await new Promise((r) => setTimeout(r, 400));
+          return true;
+        })()`);
+        if (mode === "inline") {
+          await cdp.evalJs(`document.querySelector('.editor-tools button[title="Toggle Inline View"]')?.click(); true`);
+          await sleep(400);
+        }
+        if (mode === "split") {
+          await cdp.evalJs(`document.querySelector('.editor-tools button[title="Toggle Side-by-Side View"]')?.click(); true`);
+          await sleep(400);
+        }
+        if (mode === "file") {
+          await cdp.evalJs(`document.querySelector('.editor-tools button[title="Open File"]')?.click(); true`);
+          await sleep(400);
+        }
+      };
+      await openLong("split-default");
+      const splitScroll = await wheelOverEditor();
+      await cdp.screenshot("verify-diff-scrolled.png");
+      const navBottom = await cdp.evalJs(`(async () => {
+        const sc = document.querySelector(".editor-host .cm-mergeView");
+        sc.scrollTop = 0;
+        document.querySelector('.editor-tools button[title="Next Change (Alt+F5)"]')?.click();
+        await new Promise((r) => setTimeout(r, 200));
+        document.querySelector('.editor-tools button[title="Next Change (Alt+F5)"]')?.click();
+        await new Promise((r) => setTimeout(r, 300));
+        return { scrollTop: Math.round(sc.scrollTop) };
+      })()`);
+      await openLong("inline");
+      const inlineScroll = await wheelOverEditor();
+      await openLong("split");
+      await openLong("file");
+      const fileScroll = await wheelOverEditor();
+      check(
+        "diff_and_file_scroll_whole_file",
+        splitScroll.scrollTop > 0 && splitScroll.maxLine >= 250 &&
+          navBottom.scrollTop > 1000 &&
+          inlineScroll.scrollTop > 0 && inlineScroll.maxLine >= 250 &&
+          fileScroll.scrollTop > 0 && fileScroll.maxLine >= 250,
+        { splitScroll, navBottom, inlineScroll, fileScroll }
+      );
 
       // VS Code group actions: Stage All Changes, then Unstage All Changes restores the tree.
       const groupActions = await cdp.evalJs(`(async () => {
