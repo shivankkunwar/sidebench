@@ -79,7 +79,7 @@ const fileWalkInFlight = new Set<number>();
 
 const isMac = computed(() => bootInfo.value?.os === "macos");
 const newSpaceHint = computed(() => (isMac.value ? "⌘N" : "Alt+N"));
-const roomHint = computed(() => (isMac.value ? "⌥`" : "Alt+`"));
+const roomHint = computed(() => (isMac.value ? "⌘E" : "Alt+E"));
 
 const railCompact = computed(() => {
   if (!layout.value) return false;
@@ -553,7 +553,7 @@ onUnmounted(() => {
             </span>
           </button>
         </div>
-        <span class="kbd mono" title="Also Ctrl+` or Ctrl+Shift+Y">{{ roomHint }}</span>
+        <span class="kbd mono" title="Toggle Run / Review (also Alt+1 / Alt+2 or Ctrl+Shift+Y)">{{ roomHint }}</span>
       </div>
 
       <div class="group">

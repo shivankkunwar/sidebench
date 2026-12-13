@@ -6,7 +6,7 @@ import type { Room } from "./types";
  *
  * Action          | macOS           | Windows / Linux
  * ----------------|-----------------|-------------------------
- * Toggle room     | Option+` / Ctrl+` / Ctrl+Shift+Y
+ * Toggle room     | Cmd+E           | Alt+E (also Ctrl+Shift+Y / Ctrl+`)
  * Direct room     | Cmd+1 / Cmd+2   | Alt+1 / Alt+2
  * New space       | Cmd+N           | Alt+N (or Ctrl+Shift+N)
  * Split right     | Cmd+D           | Alt+D (Run room)
@@ -59,11 +59,9 @@ export function matchAppAction(
   room: Room,
   inTerminal = false
 ): AppAction | null {
-  // Room toggle: Alt+` (Option+` on Mac), Ctrl+` fallback, and zero-conflict Ctrl+Shift+Y.
-  if (isBackquoteKey(e)) {
-    if ((e.altKey && !e.ctrlKey && !e.metaKey) || (e.ctrlKey && !e.metaKey && !e.altKey)) {
-      return "toggleRoom";
-    }
+  // Secondary room toggles: Ctrl+` fallback and zero-conflict Ctrl+Shift+Y.
+  if (isBackquoteKey(e) && e.ctrlKey && !e.metaKey && !e.altKey) {
+    return "toggleRoom";
   }
   if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && keyLetter(e) === "y") {
     return "toggleRoom";
@@ -87,6 +85,9 @@ export function matchAppAction(
   if (!e.shiftKey && (e.code === "Digit2" || e.key === "2")) return "setReviewRoom";
 
   const k = keyLetter(e);
+
+  // Primary ergonomic room toggle: Alt+E (Windows/Linux) / Cmd+E (macOS).
+  if (k === "e" && !e.shiftKey) return "toggleRoom";
 
   if (k === "n" && !e.shiftKey) return "newSpace";
   if (k === "d" && !e.shiftKey && room === "run") return "splitRight";

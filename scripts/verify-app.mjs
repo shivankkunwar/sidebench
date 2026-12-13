@@ -278,12 +278,12 @@ async function run() {
       await sleep(150);
       await cdp.screenshot("verify-run.png");
 
-      // 2. Test ALL room-toggle shortcuts from focused xterm: Alt+`, Ctrl+` (Backquote & IntlBackslash), Ctrl+Shift+Y, Alt+2/Alt+1
+      // 2. Test primary room toggle Alt+E from focused xterm, plus Ctrl+Shift+Y, Ctrl+`, Alt+1
       // Modifiers bitmask in CDP: Alt=1, Ctrl=2, Meta=4, Shift=8
-      await cdp.keyPress({ modifiers: 1, code: "Backquote", key: "`", windowsVirtualKeyCode: 192 });
+      await cdp.keyPress({ modifiers: 1, code: "KeyE", key: "e", windowsVirtualKeyCode: 69 });
       await sleep(250);
-      const afterAltBackquote = await cdp.evalJs(`window.__sidebenchProbe()`);
-      check("shortcut_alt_backquote_to_review", afterAltBackquote?.room === "review" && afterAltBackquote?.railCompact === true, afterAltBackquote);
+      const afterAltE = await cdp.evalJs(`window.__sidebenchProbe()`);
+      check("shortcut_alt_e_to_review", afterAltE?.room === "review" && afterAltE?.railCompact === true, afterAltE);
 
       // Verify Review opens on Explorer by default & Spaces rail is 54px!
       const reviewDefault = await cdp.evalJs(`(() => {
@@ -380,7 +380,7 @@ async function run() {
         let lastRoom = window.__sidebenchProbe().room;
         for (let i = 0; i < 50; i++) {
           const t0 = performance.now();
-          document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "\`", code: "Backquote", altKey: true, bubbles: true, cancelable: true }));
+          document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "e", code: "KeyE", altKey: true, bubbles: true, cancelable: true }));
           await new Promise((r) => requestAnimationFrame(r));
           const nowRoom = window.__sidebenchProbe().room;
           if (nowRoom !== lastRoom) {
