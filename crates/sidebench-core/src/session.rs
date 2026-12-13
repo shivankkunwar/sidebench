@@ -134,18 +134,44 @@ impl SessionManager {
             }
         });
 
-        // Drain PTY output continuously so Windows ConPTY never blocks on ClosePseudoConsole.
-        let sink_reader = Arc::clone(&sink_arc);
+        // Drain PTY output continuously and coalesce burst frames (up to 64 KiB / 6ms) while keeping keystroke echo instant.
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if let Some(cb) = sink_reader.lock().unwrap().as_ref() {
-                            cb(buf[..n].to_vec());
+                        if out_tx.send(buf[..n].to_vec()).is_err() {
+                            break;
                         }
                     }
+                }
+            }
+        });
+
+        let sink_reader = Arc::clone(&sink_arc);
+        thread::spawn(move || {
+            const MAX_BATCH: usize = 65_536;
+            const BURST_THRESHOLD: usize = 4_096;
+            while let Ok(mut batch) = out_rx.recv() {
+                while batch.len() < MAX_BATCH {
+                    match out_rx.try_recv() {
+                        Ok(more) => batch.extend_from_slice(&more),
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if batch.len() >= BURST_THRESHOLD {
+                                if let Ok(more) = out_rx.recv_timeout(Duration::from_millis(6)) {
+                                    batch.extend_from_slice(&more);
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+                if let Some(cb) = sink_reader.lock().unwrap().as_ref() {
+                    cb(batch);
                 }
             }
         });

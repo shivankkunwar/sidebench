@@ -64,12 +64,17 @@ fn layout_state(app: State<'_, AppState>) -> Result<LayoutState, String> {
 #[tauri::command]
 fn layout_apply(app: State<'_, AppState>, op: LayoutOp) -> Result<LayoutState, String> {
     let mut guard = app.layout.lock().map_err(|e| e.to_string())?;
-    let before = guard.all_pane_ids();
+    let before_panes = guard.all_pane_ids();
+    let before_spaces = guard.all_space_ids();
     layout::apply(&mut guard, op).map_err(|e| e.to_string())?;
-    let after = guard.all_pane_ids();
+    let after_panes = guard.all_pane_ids();
+    let after_spaces = guard.all_space_ids();
 
-    for removed in before.difference(&after) {
+    for removed in before_panes.difference(&after_panes) {
         app.sessions.kill(removed.raw());
+    }
+    for removed_space in before_spaces.difference(&after_spaces) {
+        app.sessions.kill(1_000_000 + removed_space.raw());
     }
 
     let snapshot = guard.clone();
@@ -310,13 +315,18 @@ pub fn run() {
                 .path()
                 .app_config_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("sidebench"));
-            let layout_path = config_dir.join("layout.json");
-            let fallback_cwd = app
-                .path()
-                .home_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-                .unwrap_or_else(|| ".".to_string());
+            let layout_path = std::env::var_os("SIDEBENCH_LAYOUT_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config_dir.join("layout.json"));
+            let fallback_cwd = std::env::var_os("SIDEBENCH_DEFAULT_CWD")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_else(|| {
+                    app.path()
+                        .home_dir()
+                        .ok()
+                        .and_then(|p| p.to_str().map(String::from))
+                        .unwrap_or_else(|| ".".to_string())
+                });
             let initial = layout::load_or_default(&layout_path, &fallback_cwd);
 
             app.manage(AppState {

@@ -23,16 +23,22 @@ interface ManagedTerminal {
   fit: FitAddon;
   host: HTMLDivElement;
   webgl: WebglAddon | null;
+  decoder: TextDecoder;
   attached: boolean;
   exited: boolean;
   visible: boolean;
   lastUsed: number;
+  lastCols: number;
+  lastRows: number;
   idleTimer: number | null;
   settleTimer: number | null;
+  webglDropTimer: number | null;
+  resizeTimer: number | null;
   recentText: string;
 }
 
-const MAX_WEBGL_CONTEXTS = 12;
+const MAX_WEBGL_CONTEXTS = 8;
+const HIDDEN_WEBGL_TTL_MS = 10_000;
 const PORT_RE = /(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})/gi;
 const FILE_LINK_RE = /((?:[A-Za-z]:\\|\.{0,2}\/)?[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,8}):(\d+)(?::(\d+))?/g;
 const WAITING_PROMPT_RE = /(\(y\/n\)|press enter|allow once|approve\?|continue\?)/i;
@@ -70,6 +76,14 @@ let eventsHandler: TerminalEvents = {
   onFileLink: () => {},
 };
 
+export function getTerminalPoolStats() {
+  let webglCount = 0;
+  for (const m of pool.values()) {
+    if (m.webgl) webglCount++;
+  }
+  return { poolSize: pool.size, webglCount };
+}
+
 export function configureTerminals(opts: {
   isMac: boolean;
   getRoom: () => Room;
@@ -97,6 +111,10 @@ function evictHiddenWebglIfNeeded() {
 }
 
 function enableWebgl(m: ManagedTerminal) {
+  if (m.webglDropTimer !== null) {
+    window.clearTimeout(m.webglDropTimer);
+    m.webglDropTimer = null;
+  }
   if (m.webgl || !m.visible) return;
   evictHiddenWebglIfNeeded();
   try {
@@ -113,6 +131,10 @@ function enableWebgl(m: ManagedTerminal) {
 }
 
 function disableWebgl(m: ManagedTerminal) {
+  if (m.webglDropTimer !== null) {
+    window.clearTimeout(m.webglDropTimer);
+    m.webglDropTimer = null;
+  }
   if (!m.webgl) return;
   try {
     m.webgl.dispose();
@@ -128,7 +150,7 @@ function stripAnsi(raw: string): string {
 }
 
 function scanOutput(m: ManagedTerminal, chunk: Uint8Array) {
-  const decoded = stripAnsi(new TextDecoder().decode(chunk));
+  const decoded = stripAnsi(m.decoder.decode(chunk, { stream: true }));
   if (!decoded) return;
 
   if (decoded.includes("[process exited")) {
@@ -148,7 +170,6 @@ function scanOutput(m: ManagedTerminal, chunk: Uint8Array) {
     }
   }
 
-  // Only treat multi-character output bursts as working, not single echoed keystrokes.
   if (decoded.length > 3) {
     eventsHandler.onAgentState(m.id, "working");
   }
@@ -189,6 +210,8 @@ async function attachPty(m: ManagedTerminal, startupCmd?: string) {
   };
   const cols = m.term.cols || 80;
   const rows = m.term.rows || 24;
+  m.lastCols = cols;
+  m.lastRows = rows;
   try {
     await invoke("pty_attach", {
       sessionId: m.id,
@@ -228,7 +251,7 @@ async function createManaged(
 
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== "keydown") return true;
-    return matchAppAction(e, isMacPlatform, activeRoomGetter()) === null;
+    return matchAppAction(e, isMacPlatform, activeRoomGetter(), true) === null;
   });
 
   term.registerLinkProvider({
@@ -268,12 +291,17 @@ async function createManaged(
     fit,
     host,
     webgl: null,
+    decoder: new TextDecoder("utf-8", { fatal: false }),
     attached: false,
     exited: false,
     visible: false,
     lastUsed: Date.now(),
+    lastCols: 80,
+    lastRows: 24,
     idleTimer: null,
     settleTimer: null,
+    webglDropTimer: null,
+    resizeTimer: null,
     recentText: "",
   };
 
@@ -330,7 +358,7 @@ export async function mountTerminal(opts: {
   if (opts.visible) {
     m.lastUsed = Date.now();
     enableWebgl(m);
-    fitTerminal(opts.id);
+    fitTerminal(opts.id, true);
   }
 
   if (!m.attached) {
@@ -345,21 +373,49 @@ export function setTerminalVisibility(id: number, visible: boolean) {
   if (visible) {
     m.lastUsed = Date.now();
     enableWebgl(m);
-    requestAnimationFrame(() => fitTerminal(id));
+    requestAnimationFrame(() => fitTerminal(id, true));
+  } else if (m.webgl && m.webglDropTimer === null) {
+    // Release WebGL context 10s after hiding so quick room toggles stay instant while idle spaces free GPU RAM.
+    m.webglDropTimer = window.setTimeout(() => {
+      m.webglDropTimer = null;
+      if (!m.visible) disableWebgl(m);
+    }, HIDDEN_WEBGL_TTL_MS);
   }
 }
 
-export function fitTerminal(id: number) {
+function sendPtyResizeIfChanged(m: ManagedTerminal) {
+  if (!m.attached) return;
+  if (m.term.cols === m.lastCols && m.term.rows === m.lastRows) return;
+  m.lastCols = m.term.cols;
+  m.lastRows = m.term.rows;
+  recordMetric("pty_resize", { sessionId: m.id, cols: m.term.cols, rows: m.term.rows });
+  void invoke("pty_resize", {
+    sessionId: m.id,
+    cols: m.term.cols,
+    rows: m.term.rows,
+  });
+}
+
+export function fitTerminal(id: number, immediatePty = false) {
   const m = pool.get(id);
   if (!m || !m.visible || !m.term.element) return;
   if (m.host.clientWidth < 20 || m.host.clientHeight < 20) return;
   try {
     m.fit.fit();
-    void invoke("pty_resize", {
-      sessionId: id,
-      cols: m.term.cols,
-      rows: m.term.rows,
-    });
+    const isDragging = Boolean(document.documentElement.dataset.resizing);
+    if (immediatePty && !isDragging) {
+      if (m.resizeTimer !== null) {
+        window.clearTimeout(m.resizeTimer);
+        m.resizeTimer = null;
+      }
+      sendPtyResizeIfChanged(m);
+    } else {
+      if (m.resizeTimer !== null) window.clearTimeout(m.resizeTimer);
+      m.resizeTimer = window.setTimeout(() => {
+        m.resizeTimer = null;
+        sendPtyResizeIfChanged(m);
+      }, 120);
+    }
   } catch {
     // ignore transient layout measurements
   }
@@ -369,12 +425,21 @@ export function focusTerminal(id: number) {
   pool.get(id)?.term.focus();
 }
 
-export function disposeRemovedTerminals(liveIds: Set<number>) {
+export function flushAllVisiblePtySizes() {
+  for (const m of pool.values()) {
+    if (m.visible) fitTerminal(m.id, true);
+  }
+}
+
+export function disposeRemovedTerminals(livePaneIds: Set<number>, liveSpaceIds: Set<number>) {
   for (const [id, m] of pool.entries()) {
-    if (id >= 1_000_000) continue;
-    if (!liveIds.has(id)) {
+    const keep =
+      id >= 1_000_000 ? liveSpaceIds.has(id - 1_000_000) : livePaneIds.has(id);
+    if (!keep) {
       if (m.idleTimer !== null) window.clearTimeout(m.idleTimer);
       if (m.settleTimer !== null) window.clearTimeout(m.settleTimer);
+      if (m.webglDropTimer !== null) window.clearTimeout(m.webglDropTimer);
+      if (m.resizeTimer !== null) window.clearTimeout(m.resizeTimer);
       disableWebgl(m);
       m.term.dispose();
       m.host.remove();

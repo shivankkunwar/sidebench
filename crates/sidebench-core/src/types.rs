@@ -13,6 +13,12 @@ pub struct SpaceId(pub(crate) u32);
 #[serde(transparent)]
 pub struct PaneId(pub(crate) u32);
 
+impl SpaceId {
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
 impl PaneId {
     pub fn raw(self) -> u32 {
         self.0
@@ -97,6 +103,10 @@ impl LayoutState {
             space.root.collect_panes(&mut out);
         }
         out
+    }
+
+    pub fn all_space_ids(&self) -> HashSet<SpaceId> {
+        self.spaces.iter().map(|s| s.id).collect()
     }
 
     pub fn repair_after_load(&mut self) {

@@ -51,9 +51,12 @@ export interface ChangedFile {
   untracked: boolean;
 }
 
+export type ReviewView = "explorer" | "search" | "git";
+
 export interface RepoStatus {
   isRepo: boolean;
   branch: string;
+  headOid: string;
   ahead: number;
   behind: number;
   files: ChangedFile[];

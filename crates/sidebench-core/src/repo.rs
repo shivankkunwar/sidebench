@@ -21,6 +21,7 @@ pub struct ChangedFile {
 pub struct RepoStatus {
     pub is_repo: bool,
     pub branch: String,
+    pub head_oid: String,
     pub ahead: u32,
     pub behind: u32,
     pub files: Vec<ChangedFile>,
@@ -118,7 +119,7 @@ fn run_git_stdin(cwd: &str, args: &[&str], stdin_bytes: &[u8]) -> Result<Vec<u8>
 
 pub fn status(cwd: &str) -> Result<RepoStatus, String> {
     let out = git_cmd(cwd, true)
-        .args(["status", "--porcelain=v2", "-z", "--branch", "--no-renames", "-uall"])
+        .args(["status", "--porcelain=v2", "-z", "--branch", "--no-renames", "-unormal"])
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;
 
@@ -126,6 +127,7 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
         return Ok(RepoStatus {
             is_repo: false,
             branch: String::new(),
+            head_oid: String::new(),
             ahead: 0,
             behind: 0,
             files: Vec::new(),
@@ -150,6 +152,7 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
     };
 
     let mut branch = String::new();
+    let mut head_oid = String::new();
     let mut ahead = 0u32;
     let mut behind = 0u32;
     let mut files = Vec::new();
@@ -160,7 +163,9 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
             continue;
         }
         let line = String::from_utf8_lossy(rec);
-        if let Some(rest) = line.strip_prefix("# branch.head ") {
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            head_oid = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("# branch.head ") {
             branch = rest.trim().to_string();
         } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
             let mut parts = rest.split_whitespace();
@@ -212,6 +217,7 @@ pub fn status(cwd: &str) -> Result<RepoStatus, String> {
     Ok(RepoStatus {
         is_repo: true,
         branch,
+        head_oid,
         ahead,
         behind,
         files,
