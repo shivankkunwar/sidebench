@@ -36,7 +36,7 @@ function scheduleFit() {
   if (rafId !== null) return;
   rafId = requestAnimationFrame(() => {
     rafId = null;
-    fitTerminal(props.paneId);
+    fitTerminal(props.paneId, false);
   });
 }
 
@@ -125,16 +125,16 @@ onUnmounted(() => {
         <button class="bar-btn" title="Pin startup command" @click.stop="togglePin">
           {{ pinnedCmd ? "Unpin" : "Pin" }}
         </button>
-        <button class="bar-btn" title="Split right (Mod+D)" @click.stop="emit('split', paneId, 'row')">
+        <button class="bar-btn" title="Split right (Alt+D / Cmd+D)" @click.stop="emit('split', paneId, 'row')">
           Split R
         </button>
-        <button class="bar-btn" title="Split bottom (Mod+Shift+D)" @click.stop="emit('split', paneId, 'column')">
+        <button class="bar-btn" title="Split bottom (Alt+Shift+D / Cmd+Shift+D)" @click.stop="emit('split', paneId, 'column')">
           Split B
         </button>
         <button
           v-if="canClose"
           class="bar-btn"
-          title="Close pane"
+          title="Close pane (Alt+W / Cmd+W)"
           @click.stop="emit('close', paneId)"
         >
           ×
@@ -153,24 +153,42 @@ onUnmounted(() => {
   height: 100%;
   min-width: 0;
   min-height: 0;
-  background: #121212;
+  background: #0e0e0e;
   overflow: hidden;
+  transition: background-color 140ms ease;
+}
+
+.pane[data-focused="true"] {
+  background: #121212;
 }
 
 .pane-bar {
-  height: 25px;
-  flex: 0 0 25px;
+  position: relative;
+  height: 26px;
+  flex: 0 0 26px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 8px;
-  background: var(--bg-rail);
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 9px;
+  background: oklch(10.5% 0 0);
+  border-bottom: 1px solid oklch(100% 0 0 / 0.08);
   user-select: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .pane[data-focused="true"] .pane-bar {
-  border-bottom-color: var(--border-strong);
+  background: oklch(13% 0 0);
+  border-bottom-color: oklch(100% 0 0 / 0.14);
+}
+
+.pane[data-focused="true"] .pane-bar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  background: #007acc;
 }
 
 .pane-title {
@@ -178,8 +196,13 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   font-size: 11px;
-  color: var(--ink-secondary);
+  color: var(--ink-muted);
   min-width: 0;
+  transition: color 120ms ease;
+}
+
+.pane[data-focused="true"] .pane-title {
+  color: var(--ink-primary);
 }
 
 .dot {
@@ -236,6 +259,7 @@ onUnmounted(() => {
   color: var(--ink-muted);
   font-size: 10.5px;
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, transform var(--dur-press) var(--ease-out-quad);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -243,6 +267,10 @@ onUnmounted(() => {
     background: var(--bg-elevated);
     color: var(--ink-primary);
   }
+}
+
+.bar-btn:active {
+  transform: scale(0.97);
 }
 
 .pane-slot {

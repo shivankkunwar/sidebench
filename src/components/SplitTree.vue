@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import type { AgentState, PaneId, SpaceId, SplitAxis, SplitNode } from "../lib/types";
+import { readStoredNumber, startPointerResize, writeStoredNumber } from "../lib/resize";
+import { flushAllVisiblePtySizes } from "../lib/terminals";
 import TerminalPane from "./TerminalPane.vue";
 
 const props = defineProps<{
   node: SplitNode;
   spaceId: SpaceId;
+  treePath?: string;
   cwd: string;
   focused: PaneId;
   visible: boolean;
@@ -21,31 +24,50 @@ const emit = defineEmits<{
   pin: [id: PaneId, command: string | null];
 }>();
 
-const ratio = ref(50);
-const containerRef = ref<HTMLElement | null>(null);
+const pathKey = computed(() => `sb.split.${props.spaceId}.${props.treePath ?? "r"}`);
+const initialRatio = readStoredNumber(pathKey.value, 50, 15, 85);
+const committedRatio = ref(initialRatio);
 
-function startResize(e: PointerEvent) {
+const containerRef = ref<HTMLElement | null>(null);
+const firstBranchRef = ref<HTMLElement | null>(null);
+const secondBranchRef = ref<HTMLElement | null>(null);
+
+function applyDomRatio(pct: number) {
+  if (firstBranchRef.value) firstBranchRef.value.style.flexBasis = `${pct}%`;
+  if (secondBranchRef.value) secondBranchRef.value.style.flexBasis = `${100 - pct}%`;
+}
+
+function beginResize(e: PointerEvent) {
   if (props.node.type !== "split" || !containerRef.value) return;
   const axis = props.node.axis;
   const rect = containerRef.value.getBoundingClientRect();
-  const target = e.currentTarget as HTMLElement;
-  target.setPointerCapture(e.pointerId);
+  let latest = committedRatio.value;
 
-  const onMove = (ev: PointerEvent) => {
-    const pct =
-      axis === "row"
-        ? ((ev.clientX - rect.left) / rect.width) * 100
-        : ((ev.clientY - rect.top) / rect.height) * 100;
-    ratio.value = Math.max(15, Math.min(85, pct));
-  };
+  startPointerResize({
+    event: e,
+    axis,
+    onMove: (ev) => {
+      const pct =
+        axis === "row"
+          ? ((ev.clientX - rect.left) / rect.width) * 100
+          : ((ev.clientY - rect.top) / rect.height) * 100;
+      latest = Math.max(15, Math.min(85, pct));
+      // Write directly to DOM during drag to avoid Vue re-renders per frame.
+      applyDomRatio(latest);
+    },
+    onEnd: () => {
+      committedRatio.value = latest;
+      writeStoredNumber(pathKey.value, latest);
+      flushAllVisiblePtySizes();
+    },
+  });
+}
 
-  const onUp = () => {
-    target.removeEventListener("pointermove", onMove);
-    target.removeEventListener("pointerup", onUp);
-  };
-
-  target.addEventListener("pointermove", onMove);
-  target.addEventListener("pointerup", onUp);
+function resetRatio() {
+  committedRatio.value = 50;
+  applyDomRatio(50);
+  writeStoredNumber(pathKey.value, 50);
+  flushAllVisiblePtySizes();
 }
 </script>
 
@@ -72,10 +94,11 @@ function startResize(e: PointerEvent) {
     class="split"
     :data-axis="node.axis"
   >
-    <div class="branch" :style="{ flexBasis: `${ratio}%` }">
+    <div ref="firstBranchRef" class="branch" :style="{ flexBasis: `${committedRatio}%` }">
       <SplitTree
         :node="node.first"
         :space-id="spaceId"
+        :tree-path="`${treePath ?? 'r'}0`"
         :cwd="cwd"
         :focused="focused"
         :visible="visible"
@@ -90,15 +113,18 @@ function startResize(e: PointerEvent) {
     </div>
 
     <div
-      class="divider"
+      class="pane-divider resize-handle"
       :data-axis="node.axis"
-      @pointerdown="startResize"
+      title="Drag to resize · Double-click to reset"
+      @pointerdown="beginResize"
+      @dblclick="resetRatio"
     />
 
-    <div class="branch" :style="{ flexBasis: `${100 - ratio}%` }">
+    <div ref="secondBranchRef" class="branch" :style="{ flexBasis: `${100 - committedRatio}%` }">
       <SplitTree
         :node="node.second"
         :space-id="spaceId"
+        :tree-path="`${treePath ?? 'r'}1`"
         :cwd="cwd"
         :focused="focused"
         :visible="visible"
@@ -139,30 +165,46 @@ function startResize(e: PointerEvent) {
   overflow: hidden;
 }
 
-.divider {
-  flex: 0 0 1px;
-  background: var(--border-subtle);
-  position: relative;
-  z-index: 2;
+.pane-divider {
+  background: oklch(100% 0 0 / 0.14);
 }
 
-.divider::after {
+.pane-divider[data-axis="row"] {
+  flex: 0 0 2px;
+}
+
+.pane-divider[data-axis="column"] {
+  flex: 0 0 2px;
+}
+
+.pane-divider::before {
   content: "";
   position: absolute;
-  inset: -3px;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: oklch(100% 0 0 / 0.28);
+  opacity: 0;
+  transition: opacity 140ms ease;
+  pointer-events: none;
 }
 
-.divider[data-axis="row"] {
-  cursor: col-resize;
+.pane-divider[data-axis="row"]::before {
+  width: 2px;
+  height: 28px;
 }
 
-.divider[data-axis="column"] {
-  cursor: row-resize;
+.pane-divider[data-axis="column"]::before {
+  width: 28px;
+  height: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .divider:hover {
-    background: var(--border-strong);
+  .pane-divider:hover::before,
+  .pane-divider[data-dragging="true"]::before {
+    opacity: 1;
+    background: #3794ff;
   }
 }
 </style>
