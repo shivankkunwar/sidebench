@@ -369,7 +369,14 @@ async function dispatch(op: LayoutOp) {
   }
 }
 
-async function addNewSpace() {
+/** Like Herdr: a new Space opens where the focused shell currently is. */
+function addNewSpace() {
+  const s = activeSpace.value;
+  const cwd = (s && paneCwds.get(s.focused)) || s?.cwd || "";
+  void dispatch({ type: "addSpace", name: "", cwd });
+}
+
+async function openFolderAsSpace() {
   const selected = await openDialog({
     directory: true,
     multiple: false,
@@ -441,7 +448,9 @@ function onKeydownCapture(e: KeyboardEvent) {
   } else if (action === "setReviewRoom") {
     setRoom("review");
   } else if (action === "newSpace") {
-    void addNewSpace();
+    addNewSpace();
+  } else if (action === "openFolder") {
+    void openFolderAsSpace();
   } else if (action === "splitRight") {
     void dispatch({ type: "splitPane", paneId: focused, axis: "row" });
   } else if (action === "splitBottom") {

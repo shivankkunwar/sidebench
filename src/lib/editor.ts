@@ -55,20 +55,20 @@ const oledTheme = EditorView.theme(
       outline: "1px solid rgba(136, 136, 136, 0.45)",
       borderRadius: "2px",
     },
-    // VS Code Dark Modern diff colors: line tint + stronger tint on the exact changed text.
+    // Diff tints kept low so syntax colours (green comments especially) stay readable on black.
     "&.cm-merge-a .cm-changedLine, .cm-deletedChunk": {
-      backgroundColor: "rgba(255, 0, 0, 0.2)",
+      backgroundColor: "rgba(248, 81, 73, 0.15)",
     },
     "&.cm-merge-b .cm-changedLine, .cm-inlineChangedLine": {
-      backgroundColor: "rgba(155, 185, 85, 0.2)",
+      backgroundColor: "rgba(46, 160, 67, 0.12)",
     },
     // `background` (not -color) so the library's 2px gradient underline is replaced.
     "&.cm-merge-a .cm-changedText, .cm-deletedChunk .cm-deletedText, .cm-deletedLine del": {
-      background: "rgba(255, 0, 0, 0.25) !important",
+      background: "rgba(248, 81, 73, 0.22) !important",
       textDecoration: "none",
     },
     "&.cm-merge-b .cm-changedText, .cm-insertedLine": {
-      background: "rgba(156, 204, 44, 0.25) !important",
+      background: "rgba(46, 160, 67, 0.18) !important",
       textDecoration: "none",
     },
     // VS Code diagonal fill where one side has lines the other does not.

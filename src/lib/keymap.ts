@@ -25,6 +25,7 @@ export type AppAction =
   | "setRunRoom"
   | "setReviewRoom"
   | "newSpace"
+  | "openFolder"
   | "splitRight"
   | "splitBottom"
   | "closePane"
@@ -67,10 +68,9 @@ export function matchAppAction(
     return "toggleRoom";
   }
 
-  // Secondary Windows/Linux Ctrl+Shift+N for New Space & Ctrl+S in editor outside terminals.
+  // Ctrl+S saves in the editor (outside terminals).
   if (!isMac && e.ctrlKey && !e.altKey && !e.metaKey) {
     const k = keyLetter(e);
-    if (e.shiftKey && k === "n") return "newSpace";
     if (!e.shiftKey && !inTerminal && room === "review" && k === "s") return "saveFile";
     return null;
   }
@@ -89,7 +89,7 @@ export function matchAppAction(
   // Primary ergonomic room toggle: Alt+E (Windows/Linux) / Cmd+E (macOS).
   if (k === "e" && !e.shiftKey) return "toggleRoom";
 
-  if (k === "n" && !e.shiftKey) return "newSpace";
+  if (k === "n") return e.shiftKey ? "openFolder" : "newSpace";
   if (k === "d" && !e.shiftKey && room === "run") return "splitRight";
   if (k === "d" && e.shiftKey && room === "run") return "splitBottom";
   if (k === "w" && !e.shiftKey) return "closePane";

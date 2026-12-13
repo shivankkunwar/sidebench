@@ -179,7 +179,7 @@ function beginResize(e: PointerEvent) {
     <div class="rail-foot">
       <button
         class="add-btn"
-        :title="`New Space (${newSpaceHint})`"
+        :title="`New Space in terminal folder (${newSpaceHint}) · Open Folder… (Shift+${newSpaceHint})`"
         @click="emit('addSpace')"
       >
         {{ compact ? "+" : "+ New Space" }}

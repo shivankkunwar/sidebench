@@ -811,6 +811,19 @@ async function run() {
         { metric: follow?.payload, ...followed }
       );
 
+      // 11. Alt+N (Herdr-style) opens the new Space where the focused shell is, no folder dialog.
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", modifiers: 1, key: "n", code: "KeyN", windowsVirtualKeyCode: 78 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", modifiers: 1, key: "n", code: "KeyN", windowsVirtualKeyCode: 78 });
+      await sleep(800);
+      const newHere = await cdp.evalJs(`({
+        statusCwd: document.querySelector(".statusbar span")?.textContent ?? "",
+      })`);
+      check(
+        "new_space_opens_in_shell_cwd",
+        newHere?.statusCwd.toLowerCase() === path.join(repoB, "src").toLowerCase(),
+        newHere
+      );
+
       cdp.ws.close();
     }
   } catch (err) {
