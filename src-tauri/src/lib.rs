@@ -129,6 +129,16 @@ async fn port_open(port: u16) -> bool {
 // --- Git commands (off the main thread via spawn_blocking) ---
 
 #[tauri::command]
+async fn projects_discover(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        sidebench_core::projects::discover_repos(&sidebench_core::projects::default_roots(&home))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn repo_root(cwd: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || repo::toplevel_or_self(&cwd))
         .await
@@ -367,6 +377,7 @@ pub fn run() {
             pty_resize,
             port_open,
             repo_root,
+            projects_discover,
             git_status,
             git_blob,
             git_set_index,

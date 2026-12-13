@@ -92,6 +92,9 @@ pub struct LayoutState {
     pub(crate) spaces: Vec<Space>,
     pub(crate) active_space: SpaceId,
     pub(crate) room: Room,
+    /// Most recent project folders first, for the project picker.
+    #[serde(default)]
+    pub(crate) recent: Vec<String>,
     #[serde(skip)]
     pub(crate) last_id: u32,
 }

@@ -72,6 +72,7 @@ pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
                 clean_name,
                 cwd,
             );
+            state.remember(&space.cwd);
             state.active_space = space.id;
             state.spaces.push(space);
         }
@@ -84,7 +85,8 @@ pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
             if state.spaces.len() == 1 {
                 return Err(LayoutError::LastSpace);
             }
-            state.spaces.remove(index);
+            let closed = state.spaces.remove(index);
+            state.remember(&closed.cwd);
             if state.active_space == space_id {
                 let neighbor = index.min(state.spaces.len() - 1);
                 state.active_space = state.spaces[neighbor].id;
@@ -143,6 +145,8 @@ pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
                 space.name = folder_name(&cwd);
             }
             space.cwd = cwd;
+            let moved_to = space.cwd.clone();
+            state.remember(&moved_to);
         }
     }
     Ok(())
@@ -202,8 +206,16 @@ impl LayoutState {
             active_space: first.id,
             spaces: vec![first],
             room: Room::Run,
+            recent: Vec::new(),
             last_id: 2,
         }
+    }
+
+    fn remember(&mut self, cwd: &str) {
+        const MAX_RECENT: usize = 20;
+        self.recent.retain(|p| !p.eq_ignore_ascii_case(cwd));
+        self.recent.insert(0, cwd.to_string());
+        self.recent.truncate(MAX_RECENT);
     }
 
     fn fresh_id(&mut self) -> u32 {
@@ -331,6 +343,7 @@ mod tests {
         let work = s.active_space;
         apply(&mut s, LayoutOp::SetSpaceCwd { space_id: work, cwd: "/b".into() }).unwrap();
         assert_eq!(s.active().name, "Work");
+        assert_eq!(s.recent, vec!["/b", "/a", "/home/me/code/sidebench"]);
         assert_eq!(
             apply(&mut s, LayoutOp::SetSpaceCwd { space_id: SpaceId(999), cwd: "/c".into() }),
             Err(LayoutError::UnknownSpace(SpaceId(999)))
@@ -430,7 +443,8 @@ mod tests {
                     "pinned": {}
                 }],
                 "activeSpace": 1,
-                "room": "run"
+                "room": "run",
+                "recent": []
             })
         );
     }

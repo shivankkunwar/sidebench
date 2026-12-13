@@ -24,6 +24,7 @@ export interface LayoutState {
   spaces: Space[];
   activeSpace: SpaceId;
   room: Room;
+  recent: string[];
 }
 
 export type LayoutOp =
