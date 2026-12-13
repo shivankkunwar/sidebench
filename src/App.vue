@@ -41,6 +41,7 @@ interface ReviewRoomApi {
   showView: (view: ReviewView) => void;
   toggleSidebar: () => void;
   dropSpaceState: (spaceId: number) => void;
+  hasUnsaved: (spaceId: number) => boolean;
 }
 
 const layout = ref<LayoutState | null>(null);
@@ -75,7 +76,7 @@ interface RefreshSlot {
   timer: number | null;
 }
 const refreshSlots = new Map<number, RefreshSlot>();
-const fileWalkInFlight = new Set<number>();
+const fileWalkInFlight = new Set<string>();
 
 const isMac = computed(() => bootInfo.value?.os === "macos");
 const newSpaceHint = computed(() => (isMac.value ? "⌘N" : "Alt+N"));
@@ -175,6 +176,7 @@ async function executeGitRefresh(space: Space, full: boolean) {
   try {
     const prevOid = spaceStatuses.value[space.id]?.headOid;
     const status = await invoke<RepoStatus>("git_status", { cwd: space.cwd });
+    if (!isCurrentCwd(space)) return;
     spaceStatuses.value = { ...spaceStatuses.value, [space.id]: status };
 
     const needHistory =
@@ -187,6 +189,7 @@ async function executeGitRefresh(space: Space, full: boolean) {
         invoke<CommitRow[]>("git_log", { cwd: space.cwd, limit: 150 }),
         invoke<BranchInfo[]>("git_branches", { cwd: space.cwd }).catch(() => []),
       ]);
+      if (!isCurrentCwd(space)) return;
       spaceCommits.value = { ...spaceCommits.value, [space.id]: commits };
       spaceBranches.value = { ...spaceBranches.value, [space.id]: branches };
     } else if (!status.isRepo) {
@@ -249,11 +252,13 @@ function scheduleGitRefresh(space: Space, full: boolean, immediate = false) {
 
 async function ensureSpaceFiles(space: Space, force = false) {
   if (!force && spaceFiles.value[space.id]) return;
-  if (fileWalkInFlight.has(space.id)) return;
-  fileWalkInFlight.add(space.id);
+  const walkKey = `${space.id}:${space.cwd}`;
+  if (fileWalkInFlight.has(walkKey)) return;
+  fileWalkInFlight.add(walkKey);
   const t0 = performance.now();
   try {
     const files = await invoke<string[]>("tree_files", { cwd: space.cwd }).catch(() => []);
+    if (!isCurrentCwd(space)) return;
     spaceFiles.value = { ...spaceFiles.value, [space.id]: files };
     recordMetric("tree_files", {
       spaceId: space.id,
@@ -261,8 +266,66 @@ async function ensureSpaceFiles(space: Space, force = false) {
       ms: Number((performance.now() - t0).toFixed(2)),
     });
   } finally {
-    fileWalkInFlight.delete(space.id);
+    fileWalkInFlight.delete(walkKey);
   }
+}
+
+function isCurrentCwd(space: Space): boolean {
+  return layout.value?.spaces.find((s) => s.id === space.id)?.cwd === space.cwd;
+}
+
+// Live shell directory per terminal (reported by the prompt hook via OSC 7).
+const paneCwds = new Map<number, string>();
+const followSeq = new Map<number, number>();
+
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string) => {
+    const t = p.length > 3 ? p.replace(/[\\/]+$/, "") : p;
+    return /^[A-Za-z]:/.test(t) ? t.toLowerCase() : t;
+  };
+  return norm(a) === norm(b);
+}
+
+/** Point the space (and so Review) at the repo the focused shell is standing in. */
+async function followPaneCwd(paneId: number) {
+  const cwd = paneCwds.get(paneId);
+  const sid = spaceIdForPane(paneId);
+  if (!cwd || sid === null) return;
+  const isFocused = () => {
+    const s = layout.value?.spaces.find((x) => x.id === sid);
+    return !!s && (s.focused === paneId || paneId === 1_000_000 + sid);
+  };
+  if (!isFocused()) return;
+
+  const seq = (followSeq.get(sid) ?? 0) + 1;
+  followSeq.set(sid, seq);
+  const root = await invoke<string>("repo_root", { cwd }).catch(() => cwd);
+  if (followSeq.get(sid) !== seq || !isFocused()) return;
+
+  const space = layout.value?.spaces.find((s) => s.id === sid);
+  if (!space || samePath(root, space.cwd)) return;
+  if (reviewRef.value?.hasUnsaved(sid)) {
+    showToast("Save or close edited files to follow cd");
+    return;
+  }
+
+  await dispatch({ type: "setSpaceCwd", spaceId: sid, cwd: root });
+  const drop = <T,>(rec: Record<number, T>) => {
+    const next = { ...rec };
+    delete next[sid];
+    return next;
+  };
+  spaceStatuses.value = drop(spaceStatuses.value);
+  spaceCommits.value = drop(spaceCommits.value);
+  spaceBranches.value = drop(spaceBranches.value);
+  spaceFiles.value = drop(spaceFiles.value);
+  recordMetric("space_follow_cwd", { spaceId: sid, cwd: root });
+
+  const moved = layout.value?.spaces.find((s) => s.id === sid);
+  if (!moved || !layout.value) return;
+  const reviewing = layout.value.room === "review" && sid === layout.value.activeSpace;
+  scheduleGitRefresh(moved, reviewing, true);
+  if (reviewing) void ensureSpaceFiles(moved, true);
 }
 
 async function dispatch(op: LayoutOp) {
@@ -293,6 +356,10 @@ async function dispatch(op: LayoutOp) {
       delete nextFiles[sid];
       spaceFiles.value = nextFiles;
     }
+  }
+
+  if (op.type === "focusPane") {
+    void followPaneCwd(op.paneId);
   }
 
   if (op.type === "toggleRoom" || op.type === "setRoom" || op.type === "switchSpace" || op.type === "addSpace") {
@@ -496,6 +563,10 @@ onMounted(async () => {
         const space = layout.value?.spaces.find((s) => s.id === sid) ?? activeSpace.value;
         if (!space) return;
         void openFileInReview(normalizeLinkPath(rawPath, space.cwd), line);
+      },
+      onCwdChange: (sessionId, cwd) => {
+        paneCwds.set(sessionId, cwd);
+        void followPaneCwd(sessionId);
       },
     },
   });

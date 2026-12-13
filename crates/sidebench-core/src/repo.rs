@@ -127,6 +127,23 @@ fn run_git_stdin(cwd: &str, args: &[&str], stdin_bytes: &[u8]) -> Result<Vec<u8>
     Ok(out.stdout)
 }
 
+/// The repo root containing `cwd`, or `cwd` itself when it is not inside a repo.
+pub fn toplevel_or_self(cwd: &str) -> String {
+    match run_git(cwd, &["rev-parse", "--show-toplevel"], true) {
+        Ok(out) => {
+            let top = String::from_utf8_lossy(&out).trim().to_string();
+            if top.is_empty() {
+                cwd.to_string()
+            } else if cfg!(windows) {
+                top.replace('/', "\\")
+            } else {
+                top
+            }
+        }
+        Err(_) => cwd.to_string(),
+    }
+}
+
 pub fn status(cwd: &str) -> Result<RepoStatus, String> {
     let out = git_cmd(cwd, true)
         .args(["status", "--porcelain=v2", "-z", "--branch", "--no-renames", "-unormal"])

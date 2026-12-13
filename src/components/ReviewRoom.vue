@@ -544,6 +544,18 @@ watch(
   }
 );
 
+watch(
+  () => [props.space.id, props.space.cwd] as const,
+  ([id, cwd], [prevId, prevCwd]) => {
+    if (id !== prevId || cwd === prevCwd) return;
+    // Same space, new folder: open tabs belonged to the old root.
+    destroyEditor();
+    bucketFor(id).drafts.clear();
+    tabs.value = [];
+    activeTabKey.value = null;
+  }
+);
+
 watch([() => props.drawerOpen, () => props.visible], () => void syncDrawerTerminal());
 watch(
   () => props.visible,
@@ -569,6 +581,10 @@ defineExpose({
   dropSpaceState: (spaceId: number) => {
     spaceBuckets.delete(spaceId);
   },
+  hasUnsaved: (spaceId: number) =>
+    spaceId === currentSpaceId
+      ? tabs.value.some((t) => t.dirty)
+      : (spaceBuckets.get(spaceId)?.drafts.size ?? 0) > 0,
 });
 
 onMounted(() => {

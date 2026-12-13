@@ -38,6 +38,11 @@ pub enum LayoutOp {
         pane_id: PaneId,
         command: Option<String>,
     },
+    /// The space's shell moved to another folder; auto-named spaces take the new folder's name.
+    SetSpaceCwd {
+        space_id: SpaceId,
+        cwd: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -130,6 +135,14 @@ pub fn apply(state: &mut LayoutState, op: LayoutOp) -> Result<(), LayoutError> {
                     space.pinned.remove(&pane_id);
                 }
             }
+        }
+        LayoutOp::SetSpaceCwd { space_id, cwd } => {
+            let index = state.index_of(space_id)?;
+            let space = &mut state.spaces[index];
+            if space.name == folder_name(&space.cwd) {
+                space.name = folder_name(&cwd);
+            }
+            space.cwd = cwd;
         }
     }
     Ok(())
@@ -305,6 +318,24 @@ impl SplitNode {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn set_space_cwd_renames_only_auto_named_spaces() {
+        let mut s = LayoutState::with_initial_cwd("/home/me");
+        let id = s.active_space;
+        apply(&mut s, LayoutOp::SetSpaceCwd { space_id: id, cwd: "/home/me/code/sidebench".into() }).unwrap();
+        assert_eq!(s.active().cwd, "/home/me/code/sidebench");
+        assert_eq!(s.active().name, "sidebench");
+
+        apply(&mut s, LayoutOp::AddSpace { name: "Work".into(), cwd: "/a".into() }).unwrap();
+        let work = s.active_space;
+        apply(&mut s, LayoutOp::SetSpaceCwd { space_id: work, cwd: "/b".into() }).unwrap();
+        assert_eq!(s.active().name, "Work");
+        assert_eq!(
+            apply(&mut s, LayoutOp::SetSpaceCwd { space_id: SpaceId(999), cwd: "/c".into() }),
+            Err(LayoutError::UnknownSpace(SpaceId(999)))
+        );
+    }
 
     #[test]
     fn split_then_close_returns_to_one_focused_pane() {

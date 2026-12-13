@@ -12,6 +12,7 @@ export interface TerminalEvents {
   onPortDetected: (sessionId: number, port: number) => void;
   onOutputSettled: (sessionId: number) => void;
   onFileLink: (sessionId: number, path: string, line: number, col?: number) => void;
+  onCwdChange: (sessionId: number, cwd: string) => void;
 }
 
 interface ManagedTerminal {
@@ -74,7 +75,25 @@ let eventsHandler: TerminalEvents = {
   onPortDetected: () => {},
   onOutputSettled: () => {},
   onFileLink: () => {},
+  onCwdChange: () => {},
 };
+
+/** `file://host/C:/x/y` (OSC 7) -> `C:\\x\\y` on Windows, `/x/y` elsewhere. */
+function parseOsc7(data: string): string | null {
+  const m = /^file:\/\/[^/]*(\/.*)$/.exec(data.trim());
+  if (!m) return null;
+  let path = m[1];
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // shells that do not percent-encode
+  }
+  if (/^\/[A-Za-z]:/.test(path)) {
+    path = path.slice(1).replace(/\//g, "\\");
+    if (/^[A-Za-z]:$/.test(path)) path += "\\";
+  }
+  return path || null;
+}
 
 export function getTerminalPoolStats() {
   let webglCount = 0;
@@ -304,6 +323,15 @@ async function createManaged(
     resizeTimer: null,
     recentText: "",
   };
+
+  term.parser.registerOscHandler(7, (data) => {
+    const path = parseOsc7(data);
+    if (path && path !== m.cwd) {
+      m.cwd = path;
+      eventsHandler.onCwdChange(id, path);
+    }
+    return true;
+  });
 
   term.onBell(() => {
     eventsHandler.onAgentState(id, "waiting");

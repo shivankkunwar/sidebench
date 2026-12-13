@@ -569,6 +569,29 @@ async function run() {
       const reducedMatched = await cdp.evalJs(`window.matchMedia("(prefers-reduced-motion: reduce)").matches`);
       check("reduced_motion_emulated", reducedMatched === true);
 
+      // 10. Space follows the shell: `cd` into a repo subfolder re-roots the Space at the repo top.
+      fs.mkdirSync(path.join(repoB, "src"), { recursive: true });
+      await cdp.evalJs(`(async () => {
+        await window.__sidebenchDispatch({ type: "setRoom", room: "run" });
+        await window.__sidebenchDispatch({ type: "addSpace", name: "", cwd: ${JSON.stringify(workRoot)} });
+      })()`);
+      await sleep(2500);
+      await cdp.evalJs(`document.querySelector('.run-stage[data-visible="true"] .xterm-helper-textarea')?.focus(); true`);
+      await cdp.send("Input.insertText", { text: "cd " + path.join(repoB, "src") });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      const follow = await waitForMetric("space_follow_cwd", 8_000);
+      await sleep(200);
+      const followed = await cdp.evalJs(`({
+        statusCwd: document.querySelector(".statusbar span")?.textContent ?? "",
+        railName: document.querySelector('.space.active .name, [aria-current="true"] .name')?.textContent ?? null,
+      })`);
+      check(
+        "space_follows_shell_cd",
+        Boolean(follow) && followed?.statusCwd.toLowerCase() === repoB.toLowerCase(),
+        { metric: follow?.payload, ...followed }
+      );
+
       cdp.ws.close();
     }
   } catch (err) {

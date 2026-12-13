@@ -297,6 +297,9 @@ pub fn hydrate_macos_path() {
     }
 }
 
+#[cfg(windows)]
+const PWSH_CWD_HOOK: &str = "$global:__sbPrompt = $function:prompt; function global:prompt { $l = $executionContext.SessionState.Path.CurrentLocation; if ($l.Provider.Name -eq 'FileSystem') { [Console]::Write([string][char]27 + ']7;file://localhost/' + ($l.ProviderPath -replace '\\\\','/') + [char]7) }; & $global:__sbPrompt }";
+
 fn default_shell_command() -> CommandBuilder {
     #[cfg(windows)]
     {
@@ -307,6 +310,11 @@ fn default_shell_command() -> CommandBuilder {
         };
         let mut cmd = CommandBuilder::new(shell);
         cmd.arg("-NoLogo");
+        // Wrap the user's prompt (after their profile loads) so every prompt reports
+        // the live directory as OSC 7. Review follows it, so `cd` into a repo just works.
+        cmd.arg("-NoExit");
+        cmd.arg("-Command");
+        cmd.arg(PWSH_CWD_HOOK);
         cmd
     }
     #[cfg(unix)]

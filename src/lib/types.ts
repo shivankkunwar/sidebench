@@ -35,7 +35,8 @@ export type LayoutOp =
   | { type: "splitPane"; paneId: PaneId; axis: SplitAxis }
   | { type: "closePane"; paneId: PaneId }
   | { type: "focusPane"; paneId: PaneId }
-  | { type: "pinPane"; paneId: PaneId; command: string | null };
+  | { type: "pinPane"; paneId: PaneId; command: string | null }
+  | { type: "setSpaceCwd"; spaceId: SpaceId; cwd: string };
 
 export interface BootInfo {
   appVersion: string;
