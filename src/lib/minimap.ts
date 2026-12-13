@@ -1,6 +1,6 @@
 import { StateEffect } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { highlightTree, type Highlighter } from "@lezer/highlight";
 import type { Chunk } from "@codemirror/merge";
 
@@ -94,7 +94,8 @@ export function attachMinimap(host: HTMLElement, src: MinimapSource): () => void
     const to = doc.line(last).to;
     const ink: (string | undefined)[] = new Array(to - from);
     highlightTree(
-      syntaxTree(state),
+      // Parse ahead (bounded) so off-screen regions are colored, not plain grey.
+      ensureSyntaxTree(state, to, 20) ?? syntaxTree(state),
       src.colors,
       (f, t, color) => {
         for (let i = Math.max(f, from); i < Math.min(t, to); i++) ink[i - from] = color;
