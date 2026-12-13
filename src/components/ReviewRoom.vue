@@ -75,6 +75,14 @@ function writePref(key: string, value: string) {
 }
 const diffLayout = ref<DiffLayout>(readPref("sb.diff.layout", "split") === "inline" ? "inline" : "split");
 const diffCollapse = ref(readPref("sb.diff.collapse", "0") === "1");
+const minimapOn = ref(readPref("sb.minimap", "1") === "1");
+const minimapSlot = ref<HTMLElement | null>(null);
+
+function toggleMinimap() {
+  minimapOn.value = !minimapOn.value;
+  writePref("sb.minimap", minimapOn.value ? "1" : "0");
+  void loadActiveTab();
+}
 
 function toggleDiffLayout() {
   diffLayout.value = diffLayout.value === "split" ? "inline" : "split";
@@ -270,6 +278,7 @@ async function loadActiveTab() {
       loadedKey = tab.key;
       activeEditor = mountSingleEditor({
         parent: editorSlot.value,
+        minimap: minimapOn.value ? minimapSlot.value : null,
         path: tab.path,
         text: draft ?? snap.text,
         cleanText: snap.text,
@@ -302,6 +311,7 @@ async function loadActiveTab() {
       loadedKey = tab.key;
       activeEditor = mountMergeEditor({
         parent: editorSlot.value,
+        minimap: minimapOn.value ? minimapSlot.value : null,
         layout: diffLayout.value,
         collapse: diffCollapse.value,
         path: tab.path,
@@ -334,6 +344,7 @@ async function loadActiveTab() {
       loadedKey = tab.key;
       activeEditor = mountMergeEditor({
         parent: editorSlot.value,
+        minimap: minimapOn.value ? minimapSlot.value : null,
         layout: diffLayout.value,
         collapse: diffCollapse.value,
         path: tab.path,
@@ -352,6 +363,7 @@ async function loadActiveTab() {
       loadedKey = tab.key;
       activeEditor = mountMergeEditor({
         parent: editorSlot.value,
+        minimap: minimapOn.value ? minimapSlot.value : null,
         layout: diffLayout.value,
         collapse: diffCollapse.value,
         path: tab.path,
@@ -845,6 +857,15 @@ onUnmounted(() => {
                 <i class="codicon codicon-go-to-file" />
               </button>
             </template>
+            <button
+              v-if="activeTab"
+              class="act-btn"
+              :data-on="minimapOn"
+              title="Toggle Minimap"
+              @click="toggleMinimap"
+            >
+              <i class="codicon codicon-map" />
+            </button>
             <button class="act-btn" :data-on="drawerOpen" title="Toggle Terminal (Alt+J)" @click="emit('toggleDrawer')">
               <i class="codicon codicon-terminal" />
             </button>
@@ -879,6 +900,7 @@ onUnmounted(() => {
             </dl>
           </div>
           <div ref="editorSlot" class="cm-slot" :style="{ display: activeTab ? 'block' : 'none' }" />
+          <div v-show="activeTab && minimapOn" ref="minimapSlot" class="minimap-slot" />
         </div>
       </section>
     </div>
@@ -1207,11 +1229,34 @@ onUnmounted(() => {
   min-height: 0;
   position: relative;
   overflow: hidden;
+  display: flex;
 }
 
 .cm-slot {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   height: 100%;
+}
+
+/* VS Code minimap column: right of the code, left of the scrollbar edge. */
+.minimap-slot {
+  position: relative;
+  flex: 0 0 90px;
+  width: 90px;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #111111;
+  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.04);
+}
+
+/* Out of flow: a canvas's 300px intrinsic width must never size the column. */
+.minimap-slot :deep(.sb-minimap) {
+  position: absolute;
+  inset: 0;
+  display: block;
+  cursor: default;
+  touch-action: none;
 }
 
 /* CodeMirror mounts these outside Vue's scope. The side-by-side diff scrolls on

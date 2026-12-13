@@ -593,6 +593,40 @@ async function run() {
         { splitScroll, navBottom, inlineScroll, fileScroll }
       );
 
+      // VS Code minimap: renders the file, marks hunks in its gutter, click jumps there.
+      const mini = await cdp.evalJs(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        [...document.querySelectorAll(".scm .row")].find((r) => r.textContent.includes("long.ts"))?.click();
+        await wait(450);
+        const c = document.querySelector(".minimap-slot canvas");
+        const sc = document.querySelector(".editor-host .cm-mergeView") ?? document.querySelector(".editor-host .cm-scroller");
+        if (!c || !sc) return { exists: false };
+        sc.scrollTop = 0;
+        await wait(200);
+        const img = c.getContext("2d").getImageData(0, 0, Math.max(1, Math.round(3 * devicePixelRatio)), c.height).data;
+        let hunkPx = 0;
+        for (let i = 3; i < img.length; i += 4) if (img[i] > 0) hunkPx++;
+        const text = c.getContext("2d").getImageData(Math.round(8 * devicePixelRatio), 0, 20, 40).data;
+        let inkPx = 0;
+        for (let i = 3; i < text.length; i += 4) if (text[i] > 0) inkPx++;
+        const r = c.getBoundingClientRect();
+        return { exists: true, w: Math.round(r.width), hunkPx, inkPx, click: { x: r.left + r.width / 2, y: r.top + r.height * 0.95 } };
+      })()`);
+      let miniScroll = 0;
+      if (mini?.exists) {
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: mini.click.x, y: mini.click.y });
+        await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: mini.click.x, y: mini.click.y, button: "left", clickCount: 1 });
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: mini.click.x, y: mini.click.y, button: "left", clickCount: 1 });
+        await sleep(250);
+        miniScroll = await cdp.evalJs(`Math.round((document.querySelector(".editor-host .cm-mergeView") ?? document.querySelector(".editor-host .cm-scroller")).scrollTop)`);
+        await cdp.screenshot("verify-minimap.png");
+      }
+      check(
+        "vscode_minimap_renders_and_jumps",
+        mini?.exists && mini.w >= 60 && mini.w <= 120 && mini.hunkPx > 0 && mini.inkPx > 0 && miniScroll > 1000,
+        { ...mini, miniScroll }
+      );
+
       // VS Code group actions: Stage All Changes, then Unstage All Changes restores the tree.
       const groupActions = await cdp.evalJs(`(async () => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));

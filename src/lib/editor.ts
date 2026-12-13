@@ -10,7 +10,8 @@ import {
 } from "@codemirror/merge";
 import { HighlightStyle, syntaxHighlighting, LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
-import { tags } from "@lezer/highlight";
+import { tagHighlighter, tags } from "@lezer/highlight";
+import { attachMinimap } from "./minimap";
 
 const oledTheme = EditorView.theme(
   {
@@ -99,7 +100,7 @@ const oledTheme = EditorView.theme(
   { dark: true }
 );
 
-const oledHighlight = HighlightStyle.define([
+const SYNTAX_SPECS = [
   { tag: [tags.controlKeyword, tags.moduleKeyword], color: "#C586C0" },
   {
     tag: [
@@ -144,7 +145,10 @@ const oledHighlight = HighlightStyle.define([
   { tag: tags.heading, color: "#569CD6", fontWeight: "600" },
   { tag: tags.link, color: "#3794FF", textDecoration: "underline" },
   { tag: tags.invalid, color: "#F44747" },
-]);
+];
+const oledHighlight = HighlightStyle.define(SYNTAX_SPECS);
+/** Same palette for the minimap: the "class" it yields is the color itself. */
+const minimapColors = tagHighlighter(SYNTAX_SPECS.map((spec) => ({ tag: spec.tag, class: spec.color })));
 
 export interface ActiveEditorHandle {
   getText(): string;
@@ -176,6 +180,7 @@ export function mountSingleEditor(opts: {
   cleanText?: string;
   readonly: boolean;
   line?: number;
+  minimap?: HTMLElement | null;
   onDirty: (dirty: boolean) => void;
 }): ActiveEditorHandle {
   const langCompartment = new Compartment();
@@ -206,6 +211,9 @@ export function mountSingleEditor(opts: {
       view.dispatch({ effects: langCompartment.reconfigure(ext) });
     }
   });
+  const detachMinimap = opts.minimap
+    ? attachMinimap(opts.minimap, { view, scroller: view.scrollDOM, chunks: () => [], colors: minimapColors })
+    : null;
 
   const handle: ActiveEditorHandle = {
     getText: () => view.state.doc.toString(),
@@ -232,7 +240,10 @@ export function mountSingleEditor(opts: {
     nextChange: () => {},
     prevChange: () => {},
     buildNextIndexAfterStageFirstHunk: () => null,
-    destroy: () => view.destroy(),
+    destroy: () => {
+      detachMinimap?.();
+      view.destroy();
+    },
   };
 
   if (opts.line) {
@@ -257,6 +268,7 @@ export function mountMergeEditor(opts: {
   layout: DiffLayout;
   collapse: boolean;
   line?: number;
+  minimap?: HTMLElement | null;
   onDirty: (dirty: boolean) => void;
 }): ActiveEditorHandle {
   const langA = new Compartment();
@@ -333,6 +345,14 @@ export function mountMergeEditor(opts: {
   });
 
   const chunks = () => getChunks(right.state)?.chunks ?? [];
+  const detachMinimap = opts.minimap
+    ? attachMinimap(opts.minimap, {
+        view: right,
+        scroller: merge ? merge.dom : right.scrollDOM,
+        chunks,
+        colors: minimapColors,
+      })
+    : null;
   const originalText = () =>
     left ? left.state.doc.toString() : getOriginalDoc(right.state).toString();
   const go = (cmd: typeof goToNextChunk) => {
@@ -383,7 +403,11 @@ export function mountMergeEditor(opts: {
       const toB = Math.min(chunk.toB, bDoc.length);
       return aDoc.slice(0, fromA) + bDoc.slice(fromB, toB) + aDoc.slice(toA);
     },
-    destroy: () => (merge ? merge.destroy() : right.destroy()),
+    destroy: () => {
+      detachMinimap?.();
+      if (merge) merge.destroy();
+      else right.destroy();
+    },
   };
 
   if (opts.line) {
