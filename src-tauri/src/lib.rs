@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sidebench_core::document::{self, DocumentSnapshot, Eol, SaveOutcome};
 use sidebench_core::layout::{self, LayoutOp};
-use sidebench_core::repo::{self, BranchInfo, CommitRow, RepoStatus, SyncOp};
+use sidebench_core::repo::{self, BranchInfo, CommitFile, CommitRow, RepoStatus, SyncOp};
 use sidebench_core::session::{self, SessionManager};
 use sidebench_core::tree::{self, SearchHit};
 use sidebench_core::types::LayoutState;
@@ -181,6 +181,13 @@ async fn git_commit(cwd: String, message: String) -> Result<String, String> {
 async fn git_log(cwd: String, limit: Option<usize>) -> Result<Vec<CommitRow>, String> {
     let lim = limit.unwrap_or(120);
     tauri::async_runtime::spawn_blocking(move || repo::log_graph(&cwd, lim))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_commit_files(cwd: String, hash: String) -> Result<Vec<CommitFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || repo::commit_files(&cwd, &hash))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -360,6 +367,7 @@ pub fn run() {
             git_discard,
             git_commit,
             git_log,
+            git_commit_files,
             git_branches,
             git_switch_branch,
             git_sync,

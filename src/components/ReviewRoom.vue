@@ -167,6 +167,29 @@ async function openTab(path: string, mode: "file" | "diff" | "staged", pin: bool
   activeTabKey.value = key;
 }
 
+async function openCommitDiff(commit: CommitRow, path: string) {
+  const key = `commit:${commit.shortHash}:${path}`;
+  const existing = tabs.value.find((t) => t.key === key);
+  if (existing) {
+    activeTabKey.value = key;
+    return;
+  }
+  const nextTab: OpenTab = {
+    key,
+    path,
+    mode: "commit",
+    preview: true,
+    dirty: false,
+    commitHash: commit.hash,
+    commitShortHash: commit.shortHash,
+    parentHash: commit.parents[0] ?? null,
+  };
+  const prevIdx = tabs.value.findIndex((t) => t.preview && !t.dirty);
+  if (prevIdx !== -1) tabs.value.splice(prevIdx, 1, nextTab);
+  else tabs.value.push(nextTab);
+  activeTabKey.value = key;
+}
+
 async function closeTab(key: string) {
   const idx = tabs.value.findIndex((t) => t.key === key);
   if (idx === -1) return;
@@ -250,6 +273,30 @@ async function loadActiveTab() {
         },
       });
       tab.dirty = draft !== undefined && draft !== workSnap.text;
+    } else if (tab.mode === "commit" && tab.commitHash) {
+      const [parentBlob, commitBlob] = await Promise.all([
+        tab.parentHash
+          ? invoke<string | null>("git_blob", {
+              cwd: props.space.cwd,
+              revSpec: `${tab.parentHash}:./${tab.path}`,
+            })
+          : Promise.resolve(null),
+        invoke<string | null>("git_blob", {
+          cwd: props.space.cwd,
+          revSpec: `${tab.commitHash}:./${tab.path}`,
+        }),
+      ]);
+      if (gen !== loadGen || !editorSlot.value) return;
+      loadedKey = tab.key;
+      activeEditor = mountMergeEditor({
+        parent: editorSlot.value,
+        path: tab.path,
+        leftText: parentBlob ?? "",
+        rightText: commitBlob ?? "",
+        rightReadonly: true,
+        line: tab.line,
+        onDirty: () => {},
+      });
     } else {
       const [headBlob, indexBlob] = await Promise.all([
         invoke<string | null>("git_blob", { cwd: props.space.cwd, revSpec: `HEAD:./${tab.path}` }),
@@ -274,7 +321,16 @@ async function loadActiveTab() {
 
 async function saveActive(force = false) {
   const tab = activeTab.value;
-  if (!tab || !activeEditor || !activeMeta || activeMeta.readonly || tab.mode === "staged") return;
+  if (
+    !tab ||
+    !activeEditor ||
+    !activeMeta ||
+    activeMeta.readonly ||
+    tab.mode === "staged" ||
+    tab.mode === "commit"
+  ) {
+    return;
+  }
   try {
     const outcome = await invoke<SaveOutcome>("doc_save", {
       cwd: props.space.cwd,
@@ -629,14 +685,18 @@ onUnmounted(() => {
 
             <div ref="graphBoxRef" class="git-pane" :style="{ flexBasis: `${100 - gitSplitPct}%` }">
               <GitGraph
+                :cwd="space.cwd"
                 :commits="commits"
                 :branches="branches"
                 :current-branch="status?.branch ?? ''"
                 :ahead="status?.ahead ?? 0"
                 :behind="status?.behind ?? 0"
+                :dirty-count="status?.files.length ?? 0"
                 :busy="busy"
                 @sync="(op: SyncOp) => runGitAction(() => invoke('git_sync', { cwd: space.cwd, op }), `git ${op} done`)"
                 @switch-branch="(name, create) => runGitAction(() => invoke('git_switch_branch', { cwd: space.cwd, name, create }), `Switched to ${name}`)"
+                @open-commit-diff="openCommitDiff"
+                @toast="(m) => emit('toast', m)"
               />
             </div>
           </div>
@@ -668,8 +728,9 @@ onUnmounted(() => {
               @dblclick="t.preview = false"
             >
               <span class="tab-name">{{ t.path.slice(t.path.lastIndexOf("/") + 1) }}</span>
-              <span v-if="t.mode === 'diff'" class="tab-tag mono">Working Tree</span>
-              <span v-else-if="t.mode === 'staged'" class="tab-tag mono">Staged</span>
+              <span v-if="t.mode === 'diff'" class="tab-tag">Working Tree</span>
+              <span v-else-if="t.mode === 'staged'" class="tab-tag">Staged</span>
+              <span v-else-if="t.mode === 'commit'" class="tab-tag mono">{{ t.commitShortHash }}</span>
               <span v-if="t.dirty" class="dirty-dot" />
               <button class="tab-x" title="Close tab" @click.stop="closeTab(t.key)">×</button>
             </div>
@@ -684,7 +745,7 @@ onUnmounted(() => {
               + Stage Hunk
             </button>
             <button
-              v-if="activeTab && activeTab.mode !== 'staged'"
+              v-if="activeTab && activeTab.mode !== 'staged' && activeTab.mode !== 'commit'"
               class="tool-btn"
               title="Save (Alt+S / Ctrl+S)"
               @click="saveActive(false)"

@@ -6,7 +6,7 @@ import type { ChangedFile } from "../lib/types";
 const props = defineProps<{
   files: ChangedFile[];
   activePath: string | null;
-  activeMode: "file" | "diff" | "staged" | null;
+  activeMode: "file" | "diff" | "staged" | "commit" | null;
   busy: boolean;
 }>();
 

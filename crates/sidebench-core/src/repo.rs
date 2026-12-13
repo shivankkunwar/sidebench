@@ -36,9 +36,19 @@ pub struct CommitRow {
     pub author: String,
     pub relative_time: String,
     pub refs: Vec<String>,
+    pub is_head: bool,
     pub subject: String,
     pub lane: usize,
+    pub incoming_lanes: Vec<usize>,
+    pub pass_lanes: Vec<usize>,
     pub parent_lanes: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitFile {
+    pub status: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -375,7 +385,12 @@ pub fn log_graph(cwd: &str, limit: usize) -> Result<Vec<CommitRow>, String> {
             .collect();
         let author = parts[3].to_string();
         let relative_time = parts[4].to_string();
-        let refs: Vec<String> = parts[5]
+        let raw_refs = parts[5];
+        let is_head = raw_refs
+            .split(',')
+            .map(|r| r.trim())
+            .any(|r| r == "HEAD" || r.starts_with("HEAD -> "));
+        let refs: Vec<String> = raw_refs
             .split(',')
             .map(|r| r.trim())
             .filter(|r| !r.is_empty())
@@ -383,11 +398,15 @@ pub fn log_graph(cwd: &str, limit: usize) -> Result<Vec<CommitRow>, String> {
             .collect();
         let subject = parts[6].to_string();
 
-        // Assign commit lane and route parent lanes for clean vertical graph rendering.
-        let lane = match active_lanes
+        // Record every active lane already pointing to this commit (incoming rails from above).
+        let incoming_lanes: Vec<usize> = active_lanes
             .iter()
-            .position(|slot| slot.as_deref() == Some(&hash))
-        {
+            .enumerate()
+            .filter_map(|(i, slot)| (slot.as_deref() == Some(&hash)).then_some(i))
+            .collect();
+
+        // Assign commit lane and route parent lanes for clean continuous Bézier graph rendering.
+        let lane = match incoming_lanes.first().copied() {
             Some(idx) => idx,
             None => match active_lanes.iter().position(|slot| slot.is_none()) {
                 Some(free) => {
@@ -400,6 +419,19 @@ pub fn log_graph(cwd: &str, limit: usize) -> Result<Vec<CommitRow>, String> {
                 }
             },
         };
+
+        // Other active lanes continue straight through this row.
+        let pass_lanes: Vec<usize> = active_lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                if i != lane && slot.is_some() && slot.as_deref() != Some(&hash) {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         // Clear any duplicate slots pointing to the same merged commit.
         for (i, slot) in active_lanes.iter_mut().enumerate() {
@@ -435,6 +467,11 @@ pub fn log_graph(cwd: &str, limit: usize) -> Result<Vec<CommitRow>, String> {
             active_lanes[lane] = None;
         }
 
+        // Trim trailing empty slots so lane width shrinks back after merges.
+        while matches!(active_lanes.last(), Some(None)) {
+            active_lanes.pop();
+        }
+
         rows.push(CommitRow {
             hash,
             short_hash,
@@ -442,13 +479,57 @@ pub fn log_graph(cwd: &str, limit: usize) -> Result<Vec<CommitRow>, String> {
             author,
             relative_time,
             refs,
+            is_head,
             subject,
             lane,
+            incoming_lanes,
+            pass_lanes,
             parent_lanes,
         });
     }
 
     Ok(rows)
+}
+
+/// Lists files changed in a single commit (used when expanding a commit in Git Graph).
+pub fn commit_files(cwd: &str, hash: &str) -> Result<Vec<CommitFile>, String> {
+    let trimmed = hash.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid commit hash".into());
+    }
+
+    let prefix = git_cmd(cwd, true)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let out = run_git(
+        cwd,
+        &["show", "--first-parent", "--pretty=", "--name-status", "--no-renames", "-z", trimmed],
+        true,
+    )?;
+
+    let mut files = Vec::new();
+    let mut parts = out.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(status_raw) = parts.next() {
+        let Some(path_raw) = parts.next() else {
+            break;
+        };
+        let status = String::from_utf8_lossy(status_raw).trim().chars().next().unwrap_or('M').to_string();
+        let full_path = String::from_utf8_lossy(path_raw).to_string();
+        let rel = if prefix.is_empty() {
+            Some(full_path)
+        } else {
+            full_path.strip_prefix(&prefix).map(String::from)
+        };
+        if let Some(path) = rel {
+            files.push(CommitFile { status, path });
+        }
+    }
+    Ok(files)
 }
 
 pub fn branches(cwd: &str) -> Result<Vec<BranchInfo>, String> {

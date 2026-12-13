@@ -69,9 +69,17 @@ export interface CommitRow {
   author: string;
   relativeTime: string;
   refs: string[];
+  isHead: boolean;
   subject: string;
   lane: number;
+  incomingLanes: number[];
+  passLanes: number[];
   parentLanes: number[];
+}
+
+export interface CommitFile {
+  status: string;
+  path: string;
 }
 
 export interface BranchInfo {
@@ -102,8 +110,11 @@ export interface SearchHit {
 export interface OpenTab {
   key: string;
   path: string;
-  mode: "file" | "diff" | "staged";
+  mode: "file" | "diff" | "staged" | "commit";
   preview: boolean;
   dirty: boolean;
   line?: number;
+  commitHash?: string;
+  commitShortHash?: string;
+  parentHash?: string | null;
 }

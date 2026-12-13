@@ -36,6 +36,17 @@ function initTempRepo(dir, fileName, content) {
 }
 
 initTempRepo(repoA, "app.ts", 'export const greeting = "hello sidebench";\nconsole.log(greeting);\n');
+// Add a real feature branch + merge commit so Git Graph renders multi-lane Bézier curves.
+execFileSync("git", ["checkout", "-b", "feat/ui"], { cwd: repoA, stdio: "ignore" });
+fs.writeFileSync(path.join(repoA, "src", "theme.ts"), 'export const accent = "#007ACC";\n', "utf8");
+execFileSync("git", ["add", "."], { cwd: repoA, stdio: "ignore" });
+execFileSync("git", ["commit", "-m", "add vscode dark modern accent tokens"], { cwd: repoA, stdio: "ignore" });
+execFileSync("git", ["checkout", "main"], { cwd: repoA, stdio: "ignore" });
+fs.writeFileSync(path.join(repoA, "README.md"), "# repo-alpha\n\nSidebench test repo.\n", "utf8");
+execFileSync("git", ["add", "."], { cwd: repoA, stdio: "ignore" });
+execFileSync("git", ["commit", "-m", "update readme notes"], { cwd: repoA, stdio: "ignore" });
+execFileSync("git", ["merge", "--no-ff", "feat/ui", "-m", "merge feat/ui into main"], { cwd: repoA, stdio: "ignore" });
+
 initTempRepo(repoB, "index.ts", 'export const beta = 42;\n');
 
 // Create a dirty change in repoA so Source Control has a real diff to inspect.
@@ -446,19 +457,44 @@ async function run() {
       })()`);
       check("vscode_inline_search", searchRes?.found && searchRes?.hits >= 1, searchRes);
 
-      // Alt+Shift+G -> VS Code Source Control (Changes + Graph)
+      // Alt+Shift+G -> VS Code Source Control (Changes + Graph + Commit Inspector + Commit Diff)
       await cdp.keyPress({ modifiers: 1 | 8, code: "KeyG", key: "G", windowsVirtualKeyCode: 71 });
-      await sleep(250);
+      await sleep(260);
       const gitView = await cdp.evalJs(`(async () => {
         const rows = document.querySelectorAll(".changes-panel .file-row");
         rows[0]?.click();
         await new Promise((r) => setTimeout(r, 300));
         const hasMerge = Boolean(document.querySelector(".cm-mergeView"));
-        const commits = document.querySelectorAll(".graph-wrap .commit-row").length;
-        return { changedFiles: rows.length, hasMerge, commits };
+        const commitRows = [...document.querySelectorAll(".graph-wrap .commit-row:not(.working-row)")];
+        const hasWorkingRow = Boolean(document.querySelector(".graph-wrap .working-row"));
+        // Click a commit in the graph to expand Commit Details & changed files
+        commitRows[1]?.click();
+        await new Promise((r) => setTimeout(r, 320));
+        const commitFiles = document.querySelectorAll(".commit-detail .cfile-row");
+        const detailOpen = Boolean(document.querySelector(".commit-detail"));
+        return { changedFiles: rows.length, hasMerge, commits: commitRows.length, hasWorkingRow, detailOpen, commitFileCount: commitFiles.length };
       })()`);
-      check("vscode_source_control_merge_and_graph", gitView?.changedFiles >= 1 && gitView?.hasMerge && gitView?.commits >= 1, gitView);
+      check(
+        "vscode_source_control_merge_and_graph",
+        gitView?.changedFiles >= 1 &&
+          gitView?.hasMerge &&
+          gitView?.commits >= 4 &&
+          gitView?.hasWorkingRow &&
+          gitView?.detailOpen &&
+          gitView?.commitFileCount >= 1,
+        gitView
+      );
       await cdp.screenshot("verify-review-git.png");
+
+      // Click a changed file inside Commit Details to verify opening a historical commit diff tab!
+      const commitDiffOpen = await cdp.evalJs(`(async () => {
+        document.querySelector(".commit-detail .cfile-row")?.click();
+        await new Promise((r) => setTimeout(r, 300));
+        const activeTabText = document.querySelector(".tab[data-active='true']")?.textContent?.trim() ?? "";
+        const hasMerge = Boolean(document.querySelector(".cm-mergeView"));
+        return { activeTabText, hasMerge };
+      })()`);
+      check("git_graph_open_commit_diff", commitDiffOpen?.hasMerge && commitDiffOpen?.activeTabText.length > 0, commitDiffOpen);
 
       // Alt+B -> toggle VS Code sidebar closed & open
       await cdp.keyPress({ modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
