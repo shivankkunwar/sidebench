@@ -320,10 +320,38 @@ fn default_shell_command() -> CommandBuilder {
     #[cfg(unix)]
     {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let mut cmd = CommandBuilder::new(shell);
+        let mut cmd = CommandBuilder::new(&shell);
         cmd.arg("-l");
+        // Report the live directory (OSC 7) at every prompt so Review follows `cd`.
+        if shell.ends_with("zsh") {
+            if let Some(dir) = zsh_hook_dir() {
+                cmd.env("ZDOTDIR", dir);
+            }
+        } else if shell.ends_with("bash") {
+            cmd.env("PROMPT_COMMAND", r#"printf '\e]7;file://%s%s\a' "$HOSTNAME" "$PWD""#);
+        }
         cmd
     }
+}
+
+/// zsh startup files that load the user's own files, then add an OSC 7 precmd hook.
+#[cfg(unix)]
+fn zsh_hook_dir() -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("sidebench-zsh");
+    std::fs::create_dir_all(&dir).ok()?;
+    for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+        let mut body = format!(
+            "_sb=$ZDOTDIR; ZDOTDIR=${{SIDEBENCH_USER_ZDOTDIR:-$HOME}}; [ -f \"$ZDOTDIR/{name}\" ] && . \"$ZDOTDIR/{name}\"; SIDEBENCH_USER_ZDOTDIR=$ZDOTDIR; ZDOTDIR=$_sb\n"
+        );
+        if name == ".zshrc" {
+            body.push_str("__sb_osc7() { printf '\\e]7;file://%s%s\\a' \"${HOST:-localhost}\" \"$PWD\"; }\nautoload -Uz add-zsh-hook && add-zsh-hook precmd __sb_osc7\n");
+        }
+        if name == ".zlogin" {
+            body.push_str("ZDOTDIR=$SIDEBENCH_USER_ZDOTDIR\n");
+        }
+        std::fs::write(dir.join(name), body).ok()?;
+    }
+    Some(dir)
 }
 
 #[cfg(windows)]
@@ -493,5 +521,26 @@ mod tests {
             collected.contains("SIDEBENCH_OK"),
             "expected SIDEBENCH_OK in PTY output, got: {collected:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_hook_reports_cwd_as_osc7() {
+        use std::process::{Command, Stdio};
+        if Command::new("zsh").arg("--version").output().is_err() {
+            return; // no zsh on this machine
+        }
+        let mut child = Command::new("zsh")
+            .args(["-l", "-i"])
+            .env("ZDOTDIR", zsh_hook_dir().expect("hook dir"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn zsh");
+        child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("\x1b]7;file://"), "no OSC 7 in zsh output: {text:?}");
     }
 }
